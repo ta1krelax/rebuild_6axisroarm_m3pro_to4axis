@@ -1,0 +1,6 @@
+[
+ ["T1_tau0.00+冻结", {"droop_src":"cmd","droop_fit":"linear","ema_alpha":0.20,"deadband_mm":1.2,"lag_ff_auto":false,"lag_ff":0.00,"corr_freeze_frac":0.85}],
+ ["T2_tau0.15+冻结", {"droop_src":"cmd","droop_fit":"linear","ema_alpha":0.20,"deadband_mm":1.2,"lag_ff_auto":false,"lag_ff":0.15,"corr_freeze_frac":0.85}],
+ ["T3_tau0.25+冻结", {"droop_src":"cmd","droop_fit":"linear","ema_alpha":0.20,"deadband_mm":1.2,"lag_ff_auto":false,"lag_ff":0.25,"corr_freeze_frac":0.85}],
+ ["T4_tau0.15+不冻结", {"droop_src":"cmd","droop_fit":"linear","ema_alpha":0.20,"deadband_mm":1.2,"lag_ff_auto":false,"lag_ff":0.15,"corr_freeze_frac":0.0}]
+]

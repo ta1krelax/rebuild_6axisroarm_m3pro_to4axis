@@ -1,0 +1,8 @@
+[
+ ["B0_基准",              {}],
+ ["S1_直线前馈+无速前馈",   {"droop_src":"cmd","droop_fit":"linear","lag_ff_auto":false,"lag_ff":0.0}],
+ ["S2_S1+EMA20+死区1.2",  {"droop_src":"cmd","droop_fit":"linear","lag_ff_auto":false,"lag_ff":0.0,"ema_alpha":0.20,"deadband_mm":1.2}],
+ ["S3_常数前馈版",         {"droop_src":"cmd","droop_fit":"const","lag_ff_auto":false,"lag_ff":0.0,"ema_alpha":0.20,"deadband_mm":1.2}],
+ ["S4_S2+半速前馈0.15",   {"droop_src":"cmd","droop_fit":"linear","lag_ff_auto":false,"lag_ff":0.15,"ema_alpha":0.20,"deadband_mm":1.2}],
+ ["S5_S2+过85%冻结",      {"droop_src":"cmd","droop_fit":"linear","lag_ff_auto":false,"lag_ff":0.0,"ema_alpha":0.20,"deadband_mm":1.2,"corr_freeze_frac":0.85}]
+]
