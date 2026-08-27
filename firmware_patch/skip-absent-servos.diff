@@ -1,0 +1,126 @@
+--- a/RoArm-M3_example/RoArm-M3_config.h	2026-08-27 09:55:53.176556200 -0500
++++ b/RoArm-M3_example/RoArm-M3_config.h	2026-08-27 09:55:53.180926600 -0500
+@@ -91,6 +91,23 @@
+ #define ROLL_SERVO_ID    16
+ #define GRIPPER_SERVO_ID 17
+ 
++// ---- 未安装的总线舵机 ----
++// 舵机从总线上拆掉之后，固件还是会去读它，读不到就要等 SCServo 库的
++// IOTimeOut（默认 100ms）。而 loop() 每一轮都无条件调一次
++// RoArmM3_getPosByServoFeedback()，两个缺失 ID 就是每轮白等 200ms，
++// 整机反馈率从十几赫兹掉到 4Hz 左右，串口指令也跟着堆积。
++//
++// 还有个更要命的：waitMove2Goal() 发现某个舵机读不到时会执行
++// servoTorqueCtrl1(254, 0) —— 广播松掉所有舵机的扭矩，手臂当场塌下来。
++// 而 servoTorqueCtrl(254,0)（也就是 T:210 松扭矩）会先调 Move_to_location()，
++// 那里面正好有 waitMove2Goal(ROLL_SERVO_ID, ...)。
++//
++// 把不在机上的 ID 在这里标成 1，上面两个问题一起解决。
++// 装回舵机的话记得改回 0 并重新烧录。
++#define SERVO_ABSENT_WRIST    0   // ID 15
++#define SERVO_ABSENT_ROLL     1   // ID 16 已拆
++#define SERVO_ABSENT_GRIPPER  1   // ID 17 已拆
++
+ #define ARM_SERVO_MIDDLE_POS  2047
+ #define ARM_SERVO_MIDDLE_ANGLE 180
+ #define ARM_SERVO_POS_RANGE   4096
+--- a/RoArm-M3_example/RoArm-M3_module.h	2026-08-27 09:55:53.178921800 -0500
++++ b/RoArm-M3_example/RoArm-M3_module.h	2026-08-27 09:55:53.181926500 -0500
+@@ -69,7 +69,39 @@
+ // and get the information saved in servoFeedback[5].
+ // returnType: false - return everything.
+ //              true - return only when failed.
++// 这个 ID 的舵机还在机上吗？不在的话就别去总线上读它。
++static inline bool servoIsAbsent(byte servoID) {
++#if SERVO_ABSENT_WRIST
++  if (servoID == WRIST_SERVO_ID)   return true;
++#endif
++#if SERVO_ABSENT_ROLL
++  if (servoID == ROLL_SERVO_ID)    return true;
++#endif
++#if SERVO_ABSENT_GRIPPER
++  if (servoID == GRIPPER_SERVO_ID) return true;
++#endif
++  return false;
++}
++
++
+ bool getFeedback(byte servoID, bool returnType) {
++  // 不在机上的舵机：完全不碰总线，直接填一组不会触发任何保护的固定值。
++  // pos 用中位是有讲究的：calculateRadByFeedback() 会拿它算角度，
++  // 中位对 ROLL 得 0、对夹爪得 3.14，正好是这两个关节的常态值，
++  // 上位机看到的 r/g 依旧是合理数字，逆解也不会被带偏。
++  // current 必须是 0，否则 Stall_detection() 会误报过流。
++  if (servoIsAbsent(servoID)) {
++    servoFeedback[servoID - 11].status       = false;
++    servoFeedback[servoID - 11].pos          = ARM_SERVO_MIDDLE_POS;
++    servoFeedback[servoID - 11].speed        = 0;
++    servoFeedback[servoID - 11].load         = 0;
++    servoFeedback[servoID - 11].voltage      = 0;
++    servoFeedback[servoID - 11].current      = 0;
++    servoFeedback[servoID - 11].temper       = 0;
++    servoFeedback[servoID - 11].mode         = 0;
++    servoFeedback[servoID - 11].Torquestatus = 0;
++    return false;
++  }
+   if(st.FeedBack(servoID)!=-1) {
+     servoFeedback[servoID - 11].status = true;
+   	servoFeedback[servoID - 11].pos = st.ReadPos(-1);
+@@ -138,13 +170,17 @@
+   st.WritePosEx(WRIST_SERVO_ID, ARM_SERVO_MIDDLE_POS, ARM_SERVO_INIT_SPEED, ARM_SERVO_INIT_ACC);
+   waitMove2Goal(WRIST_SERVO_ID, ARM_SERVO_MIDDLE_POS, 80);
+ 
++#if !SERVO_ABSENT_ROLL
+   st.WritePosEx(ROLL_SERVO_ID, ARM_SERVO_MIDDLE_POS, ARM_SERVO_INIT_SPEED, ARM_SERVO_INIT_ACC);
+   waitMove2Goal(ROLL_SERVO_ID, ARM_SERVO_MIDDLE_POS, 80);
++#endif
+ 
+   st.WritePosEx(ELBOW_SERVO_ID, ARM_SERVO_MIDDLE_POS+1024, ARM_SERVO_INIT_SPEED, ARM_SERVO_INIT_ACC);
+   waitMove2Goal(ELBOW_SERVO_ID, ARM_SERVO_MIDDLE_POS+1024, 80);
+ 
++#if !SERVO_ABSENT_GRIPPER
+   st.WritePosEx(GRIPPER_SERVO_ID, ARM_SERVO_MIDDLE_POS, ARM_SERVO_INIT_SPEED, ARM_SERVO_INIT_ACC);
++#endif
+ }
+ // ctrl the torque lock of a servo.
+ // input the servo ID and command: 1-on : produce torque.
+@@ -181,6 +217,10 @@
+ // position check.
+ // it will wait for the servo to move to the goal position.
+ void waitMove2Goal(byte InputID, s16 goalPosition, s16 offSet){
++  // 不在机上的舵机永远等不到"到位"，而下面循环里一旦发现 status 为假
++  // 就会 servoTorqueCtrl1(254, 0) 广播松扭矩，整条手臂会当场塌下来。
++  // 直接返回，别进那个循环。
++  if (servoIsAbsent(InputID)) { return; }
+   while(servoFeedback[InputID - 11].pos < goalPosition - offSet || 
+         servoFeedback[InputID - 11].pos > goalPosition + offSet){
+ 
+@@ -284,10 +324,14 @@
+   st.WritePosEx(ELBOW_SERVO_ID, ARM_SERVO_MIDDLE_POS, ARM_SERVO_INIT_SPEED, ARM_SERVO_INIT_ACC);
+   waitMove2Goal(ELBOW_SERVO_ID, ARM_SERVO_MIDDLE_POS, 80);
+   st.WritePosEx(WRIST_SERVO_ID, ARM_SERVO_MIDDLE_POS, ARM_SERVO_INIT_SPEED, ARM_SERVO_INIT_ACC);
++#if !SERVO_ABSENT_ROLL
+   st.WritePosEx(ROLL_SERVO_ID, ARM_SERVO_MIDDLE_POS, ARM_SERVO_INIT_SPEED, ARM_SERVO_INIT_ACC);
++#endif
+ 
++#if !SERVO_ABSENT_GRIPPER
+   if(InfoPrint == 1){Serial.println("Moving GRIPPER_SERVO to middle position.");}
+   st.WritePosEx(GRIPPER_SERVO_ID, ARM_SERVO_MIDDLE_POS, ARM_SERVO_INIT_SPEED, ARM_SERVO_INIT_ACC);
++#endif
+ 
+   delay(1000);
+ }
+@@ -628,9 +672,12 @@
+   getFeedback(ELBOW_SERVO_ID, true);
+ 
+   getFeedback(WRIST_SERVO_ID, true);
++#if !SERVO_ABSENT_ROLL
+   getFeedback(ROLL_SERVO_ID, true);
+-
++#endif
++#if !SERVO_ABSENT_GRIPPER
+   getFeedback(GRIPPER_SERVO_ID, true);
++#endif
+ 
+   radB = calculateRadByFeedback(servoFeedback[BASE_SERVO_ID - 11].pos, BASE_JOINT);
+   radS = calculateRadByFeedback(servoFeedback[SHOULDER_DRIVING_SERVO_ID - 11].pos, SHOULDER_JOINT);
