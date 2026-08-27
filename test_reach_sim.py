@@ -5,7 +5,8 @@
     py test_reach_sim.py
 
 验证：状态机流程、95% 限位判据、够不着判据、刹停不过冲、
-      停留时长、返回精度、锁定轴不漂、急停、各轨迹算法都能跑。
+      停留时长、返回精度、锁定轴不漂、急停、各轨迹算法都能跑、
+      碰撞检测与沿原路退回（用 sim_arm 的障碍物功能，不用真机去撞）。
 """
 
 import math
@@ -19,7 +20,8 @@ roarm_m3.serial.Serial = sim_arm.SimArmSerial
 
 from roarm_m3 import RoArmM3, JOINT_LIMITS_RAD, Joint
 from horizontal_reach import (HorizontalReach, ReachConfig, HomePose,
-                              PHASE_DONE, PHASE_ABORT, limit_band)
+                              PHASE_DONE, PHASE_ABORT, PHASE_COLLIDE,
+                              PHASE_RETRACE, limit_band)
 from trajectory import RUCKIG_AVAILABLE
 
 DEG = 180.0 / math.pi
@@ -318,6 +320,94 @@ check("急停后钉在当前位置", abs(last1041["x"] - fb_now["x"]) < 8.0,
 print()
 print("=" * 70)
 print("7) 四种算法都能完整跑一遍，并给出抖动对比")
+print()
+print("=" * 70)
+print("8) 碰撞检测 + 沿原路退回")
+print("=" * 70)
+# 在半径 = 起始半径 + 110mm 处摆一个障碍物。目标行程 220mm，所以必撞。
+arm4 = connect()
+fb0 = arm4.latest(1051)
+r0 = math.hypot(float(fb0["x"]), float(fb0["y"]))
+OBST = 110.0
+arm4._ser.set_obstacle(r0 + OBST, load_gain=40.0)
+cfg = ReachConfig(profile="ruckig", max_vel=50, max_acc=100, max_jerk=400,
+                  stroke_mm=220, max_travel=250, rate_hz=25, fb_divisor=2,
+                  dwell_s=0.3, settle_s=1.0, leadin_mm=25, leadin_vel=15,
+                  lock_pitch=True, lag_ff_auto=False, lag_ff=0.0,
+                  droop_ff=False, droop_learn=False,
+                  use_load_limit=True, load_limit=300, collide_ticks=2,
+                  collide_backoff_mm=3.0, collide_hold_s=0.4, retrace_vel=30.0)
+rc, events, phases, elapsed = run_reach(arm4, cfg, timeout=90)
+for lvl, m in events:
+    print(f"     [{lvl}] {m}")
+
+check("判定为碰撞", rc.collision is not None, rc.stop_reason)
+check("终态是碰撞停止", rc.phase == PHASE_COLLIDE, rc.phase)
+check("走过了退回阶段", PHASE_RETRACE in phases, phases)
+check("没有走完全程（被障碍物拦住了）", rc.reached_cmd < 200,
+      f"指令最远 {rc.reached_cmd:.1f}mm")
+if rc.collision:
+    c = rc.collision
+    over = c["s_meas"] - OBST
+    check("在障碍物附近判定的", abs(over) < 25.0,
+          f"障碍物 {OBST:.0f}mm，判定于 {c['s_meas']:.1f}mm（超 {over:+.1f}mm）")
+    check("负载确实超了阈值", c["load"] > c["limit"],
+          f"{c['joint']} 负载 {c['load']:.0f} > {c['limit']}")
+    check("停住的位置在实测位置之后没有再往前",
+          c["s_hold"] <= c["s_meas"] + 1e-6,
+          f"s_hold {c['s_hold']:.1f} <= s_meas {c['s_meas']:.1f}")
+
+# 判定之后指令绝不允许再越过 s_hold —— 这是"不再往障碍物里怼"的硬保证
+if rc.collision:
+    t_hit = rc.collision["t"]
+    after = [x for x in rc.samples if x["t"] >= t_hit]
+    worst = max((x["s_out"] for x in after), default=0.0)
+    check("判定之后指令没有再越过停住点", worst <= rc.collision["s_hold"] + 1e-6,
+          f"之后指令最大 {worst:.2f}mm，停住点 {rc.collision['s_hold']:.2f}mm")
+
+# 退回到起点
+check("退回到了起点", abs(rc.samples[-1]["s_meas"]) < 4.0,
+      f"最后实测行程 {rc.samples[-1]['s_meas']:.2f}mm")
+retr = [x for x in rc.samples if x["phase"] == PHASE_RETRACE]
+check("退回过程行程单调下降",
+      all(retr[i + 1]["s_out"] <= retr[i]["s_out"] + 0.6
+          for i in range(len(retr) - 1)) if len(retr) > 3 else False,
+      f"{len(retr)} 拍")
+check("退回时闭环不参与",
+      all(x["corr_live"] == 0 for x in retr) if retr else False)
+check("来路记录非空且单调",
+      len(rc.trail) > 5 and all(rc.trail[i + 1][0] > rc.trail[i][0]
+                                for i in range(len(rc.trail) - 1)),
+      f"{len(rc.trail)} 个点，{rc.trail[0][0]:.1f}~{rc.trail[-1][0]:.1f}mm")
+# 退回用的修正量必须来自来路，不是重新算的
+if retr and rc.trail:
+    zs = [z for _, z, _, _ in rc.trail]
+    check("退回时的 corr_z 落在来路记录的范围内",
+          all(min(zs) - 0.6 <= x["corr_z"] <= max(zs) + 0.6 for x in retr),
+          f"来路 corr_z {min(zs):+.2f}~{max(zs):+.2f}")
+arm4._ser.set_obstacle(None)
+arm4.close()
+
+print()
+print("=" * 70)
+print("9) 没有障碍物时碰撞检测不误报")
+print("=" * 70)
+arm5 = connect()
+cfg = ReachConfig(profile="ruckig", max_vel=50, max_acc=100, max_jerk=400,
+                  stroke_mm=180, max_travel=210, rate_hz=25, fb_divisor=2,
+                  dwell_s=0.3, settle_s=1.0, leadin_mm=25, leadin_vel=15,
+                  lock_pitch=True, lag_ff_auto=False, lag_ff=0.0,
+                  use_load_limit=True, load_limit=300, collide_ticks=2)
+rc, events, phases, elapsed = run_reach(arm5, cfg, timeout=90)
+check("正常跑完，没有误报碰撞",
+      rc.phase == PHASE_DONE and rc.collision is None,
+      f"{rc.phase}, collision={rc.collision}, 停止原因={rc.stop_reason}")
+peak = max((x["load_peak"] for x in rc.samples), default=0)
+check("全程负载峰值远低于阈值", peak < cfg.load_limit,
+      f"峰值 {peak:.0f} vs 阈值 {cfg.load_limit}")
+arm5.close()
+
+print()
 print("=" * 70)
 print(f"     {'算法':<12}{'行程mm':>9}{'耗时s':>8}{'Y峰峰':>9}{'Z峰峰':>9}{'跟踪误差std':>13}")
 for key in ("trapezoid", "scurve", "quintic", "ruckig"):

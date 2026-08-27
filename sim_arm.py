@@ -27,11 +27,28 @@ REACH = L1 + L2 - 1.0
 
 
 class SimArmSerial:
-    def __init__(self, *a, noise=0.15, tau=0.06, **kw):
+    """假串口 + 一个能摆障碍物的机械臂。
+
+    `obstacle_r` 是障碍物所在的半径（mm）。指令越过它之后：
+
+      · 实际位置被钳在障碍物上（末端顶住了，走不过去）
+      · 关节负载按"指令越过了多少"上涨 —— 这就是碰撞检测要看的信号
+
+    有了它，碰撞检测和沿原路退回的整条通路都能在仿真里验证，
+    不用在真机上真的去撞一次。负载只加在肩/肘/腕上，**不加在底座上**：
+    真机上 base 的负载字段恒为 0（见 FINDINGS），检测不到底座方向的碰撞，
+    仿真也要如实反映这一点，否则测试会给出假的安心感。
+    """
+
+    def __init__(self, *a, noise=0.15, tau=0.06, obstacle_r=None,
+                 load_gain=40.0, **kw):
         self.is_open = True
         self.sent = []
         self.noise = noise
         self.tau = tau
+        self.obstacle_r = obstacle_r
+        self.load_gain = load_gain
+        self._push = 0.0            # 指令越过障碍物多少 mm
         self._rx = queue.Queue()
         self._lock = threading.Lock()
 
@@ -105,6 +122,15 @@ class SimArmSerial:
         while not self._stop.is_set():
             with self._lock:
                 cx, cy, cz, _ = self._clamp_to_reach(self.cmd["x"], self.cmd["y"], self.cmd["z"])
+                if self.obstacle_r is not None:
+                    r = math.hypot(cx, cy)
+                    if r > self.obstacle_r:
+                        # 顶住了：实际位置停在障碍物上，越过的那部分变成负载
+                        self._push = r - self.obstacle_r
+                        k2 = self.obstacle_r / r
+                        cx, cy = cx * k2, cy * k2
+                    else:
+                        self._push = 0.0
                 k = 1.0 - math.exp(-dt / self.tau)
                 if self.torque:
                     self.act["x"] += (cx - self.act["x"]) * k
@@ -138,6 +164,8 @@ class SimArmSerial:
         z = a["z"] + random.gauss(0, n)
         b, s, e, t = self._ik(a["x"], a["y"], a["z"], a["t"])
         jn = n * 0.002
+        # 顶住障碍物时负载上涨。base 恒为 0，和真机一致。
+        push = self._push * self.load_gain
         return {
             "T": 1051, "x": round(x, 4), "y": round(y, 4), "z": round(z, 4),
             "tit": round(a["t"] + random.gauss(0, jn), 6),
@@ -146,7 +174,8 @@ class SimArmSerial:
             "e": round(e + random.gauss(0, jn), 6),
             "t": round(t + random.gauss(0, jn), 6),
             "r": round(a["r"], 6), "g": round(a["g"], 6),
-            "tB": 12, "tS": 90, "tE": 60, "tT": 20, "tR": 8, "tG": -5,
+            "tB": 0, "tS": round(90 + push), "tE": round(60 + push),
+            "tT": round(20 + push * 0.5), "tR": 8, "tG": -5,
             "torswitchB": self.torque, "torswitchS": self.torque, "torswitchE": self.torque,
             "torswitchT": self.torque, "torswitchR": self.torque, "torswitchG": self.torque,
             "v": 1210,
@@ -159,6 +188,19 @@ class SimArmSerial:
             for k, v in kw.items():
                 self.cmd[k] = float(v)
                 self.act[k] = float(v)
+
+    def set_obstacle(self, r=None, load_gain=None):
+        """在半径 r 处摆一个障碍物；r=None 撤掉。"""
+        with self._lock:
+            self.obstacle_r = r
+            if load_gain is not None:
+                self.load_gain = load_gain
+            self._push = 0.0
+
+    @property
+    def push(self):
+        """当前指令越过障碍物多少 mm（测试用）。"""
+        return self._push
 
     def last(self):
         with self._lock:

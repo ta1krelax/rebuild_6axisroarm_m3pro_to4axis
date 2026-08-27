@@ -33,6 +33,10 @@ from trajectory import EMA, PI, clamp, deadband, make_profile
 FB_KEY = {"base": "b", "shoulder": "s", "elbow": "e", "wrist": "t", "roll": "r", "hand": "g"}
 LOAD_KEY = {"base": "tB", "shoulder": "tS", "elbow": "tE",
             "wrist": "tT", "roll": "tR", "hand": "tG"}
+# 扭矩开关位。读不到的舵机这一位是 0，它的负载字段就是垃圾值（见 FINDINGS），
+# 碰撞检测必须跳过，否则拆掉的 roll/夹爪会一直误报。
+TORQ_KEY = {"base": "torswitchB", "shoulder": "torswitchS", "elbow": "torswitchE",
+            "wrist": "torswitchT", "roll": "torswitchR", "hand": "torswitchG"}
 # 参与限位判据的四个轴（就是用户调水平时会动的那四个）
 GUARD_JOINTS = ("base", "shoulder", "elbow", "wrist")
 
@@ -43,6 +47,8 @@ PHASE_BRAKE = "刹停"
 PHASE_DWELL = "停留"
 PHASE_RETURN = "返回"
 PHASE_SETTLE = "回位稳定"
+PHASE_COLLIDE = "碰撞停止"
+PHASE_RETRACE = "沿原路退回"
 PHASE_DONE = "完成"
 PHASE_ABORT = "已急停"
 
@@ -66,7 +72,13 @@ class ReachConfig:
     max_acc: float = 80.0           # mm/s^2
     max_jerk: float = 400.0         # mm/s^3
     # 限位与安全
-    max_travel: float = 200.0       # mm，安全行程上限
+    max_travel: float = 200.0       # mm，安全行程上限（硬兜底，不是运动终点）
+    # 这一趟实际要走多远。0 = 就走到 max_travel。
+    # 分开两个量是因为它们的角色不一样：终点由 kinematics 按起始姿态算出来
+    # （几何极限 × 一个用户给的比例），max_travel 只是"再怎么样也不许超过"。
+    # 合成一个的话终点永远等于上限，控制器就走不到"点到点、到位即停"那条
+    # 干净的路径，只能靠"走满上限"这个停止判据触发刹停，末端还要多冲一截。
+    stroke_mm: float = 0.0
     joint_limit_frac: float = 0.95  # 关节可用行程比例
     # 预测性刹车：按关节当前角速度 × 刹车时间预判会不会冲出可用区间，
     # 提前开始刹停。关掉的话就是撞到边界才刹，刹停过程中还会往外走一截。
@@ -79,8 +91,32 @@ class ReachConfig:
     track_err_limit: float = 40.0   # mm，位置差的兜底阈值（仅在关掉抗饱和时用）
     track_err_ticks: int = 8        # 连续多少拍才判定
     plane_tol: float = 25.0         # mm，偏离记录平面的容忍度
-    load_limit: int = 800
-    use_load_limit: bool = True
+    # ---- 碰撞检测 ----
+    # 判据就是"任一关节负载超过阈值"。阈值怎么定：这台机器正常运动时
+    # （data/run_v4_3cycles.csv，50mm/s，各阶段各关节 |load| 的实测）
+    #        起步整定   前伸    返回    正常峰值
+    #   肩      51      63     127      127
+    #   肘     127     135      91      135
+    #   腕     103      75      67      103
+    #   底座      0       0       0        0     ← 这台机器 base 根本不报负载
+    # 所以正常峰值是 135，默认阈值取 300（≈2.2 倍余量）。
+    # 旧默认 800 是正常峰值的 6 倍，等于这个判据从来没生效过。
+    #
+    # **base 恒为 0 意味着底座方向的碰撞检测不到。** 只有肩/肘/腕能报。
+    # 另外只信 torswitch=1 的关节 —— 不在总线上的舵机（这台机器拆了 roll 和
+    # 夹爪）负载字段是垃圾值，见 FINDINGS。
+    load_limit: int = 300           # 用户设定的负载阈值
+    use_load_limit: bool = True     # 关掉就完全不做碰撞检测
+    collide_ticks: int = 2          # 连续多少个**新反馈帧**超阈值才判定（去抖）
+    # 撞上之后的动作：先就地停住 -> 停一下 -> 沿原路退回起点
+    # 停的时候要下发"末端**实测**位置往回 backoff"，不能下发轨迹的刹停点：
+    # v4 关掉了速度前馈，指令本来就领先实测约 v·τ≈16mm，照着指令停等于
+    # 再往障碍物里怼 16mm。
+    collide_backoff_mm: float = 3.0
+    collide_hold_s: float = 0.4     # 判定后先原地保持多久（等停稳、等负载回落）
+    retrace_vel: float = 30.0       # 沿原路退回的速度 mm/s
+    collide_stuck_s: float = 2.0    # 退了这么久负载还下不来就急停并保持
+    trail_bin: float = 2.0          # 记录来路的行程分辨率 mm
     # 反馈与闭环
     fb_divisor: int = 3             # 每几拍请求一次反馈（固件反馈约 4Hz 封顶）
     ema_alpha: float = 0.35
@@ -124,6 +160,60 @@ class ReachConfig:
     droop_learn: bool = True        # 每一趟都继续修正曲线（连续运行会越跑越准）
     droop_bin: float = 5.0          # mm，曲线的行程分辨率
     droop_lr: float = 0.35          # 学习率
+    # ---- 下垂前馈的平顺化（实测：中段抖动主要就是这条通道造出来的）----
+    # 把 run_final_3cycles 离线分解一遍（0.5~3Hz 带通 RMS，单位 mm）：
+    #        z_ff 通道   PI 通道   实测 dz 抖动
+    #   1 轮   0.75      0.28        1.19
+    #   2 轮   1.05      0.46        1.63
+    #   3 轮   1.69      0.58        2.17
+    # 抖动**逐轮变差**，而且七成来自 z_ff。原因是这条通道有两处放大噪声：
+    #   1) 按**实测**行程 s_meas 查表，而 s_meas 带编码器量化噪声
+    #   2) 5mm 分箱 + lr=0.35 的在线更新让表本身是锯齿状的，越学越细碎
+    # 对策：查表改用平滑的指令行程；表本身降阶。FINDINGS 已经量到"真正需要的
+    # 补偿从 s=18mm 起就稳定在 24~26mm"，所以降成常数/直线并不损失信息。
+    droop_src: str = "meas"         # "meas"=按实测行程查表（旧行为）"cmd"=按指令行程
+    droop_fit: str = "table"        # "table"=原样插值  "const"=拟合常数  "linear"=拟合直线
+    droop_smooth: int = 0           # >1 时先对分箱做这么宽的滑动平均再用
+    droop_fit_min_mm: float = 15.0  # 拟合只用行程大于这个值的分箱（起步几箱不可信）
+    # ---- 修正通道的平顺化 ----
+    # 反馈 12.5Hz、控制 25Hz，同一帧会被连续两拍读到。PI 每拍都更新的话，
+    # 同一个误差被积分两次，等于把 ki 悄悄翻倍，还把阶梯状的量化噪声直接
+    # 喂进指令。pi_on_fresh 让闭环只在真的有新数据时动，其余拍保持上一次的值。
+    pi_on_fresh: bool = False
+    corr_slew: float = 0.0          # mm/拍，修正量斜率限幅（0=关闭）——直接给指令抖动设上限
+    # 用户明确说"靠近极限的范围内允许抖动，而且不需要微调"。走过本趟行程的
+    # 这个比例之后就冻结修正量，不再追着噪声动。0 = 不冻结。
+    corr_freeze_frac: float = 0.0
+    # ---- 俯仰（姿态保持）单独一套参数 ----
+    # 用户的核心要求是"前伸全程保持初始设定的角度不变"。原来这一路的死区和限幅
+    # 是**硬编码**的（0.3° / 0.15rad），而且 kp/ki 跟 z 那一路共用，调不了。
+    #
+    # 实测（data/run_v4_3cycles.csv，按控制器实际用的 home.t 为参考）：
+    #   前伸段稳态误差 −0.20°，corr_t 已经积到 −1.0°，说明积分在正常工作；
+    #   误差中位 0.264°，而死区是 0.3° —— **59% 的帧落在死区内，闭环完全不动**。
+    #   带通（高频）只有 0.082° ≈ 1 个编码器步，那是硬件底，压不动。
+    # 也就是说：**姿态保持的精度上限就是这个死区**，它是唯一的瓶颈。
+    #
+    # 缩小死区能直接换来精度，但别缩到一步以下：z 那一路踩过这个坑 ——
+    # 死区 0.4mm（≈0.85 个末端步长）比 1.2mm（≈2.5 步）**更抖**，
+    # 因为指令在半步上游走会让舵机在两个整数位置之间来回跳。
+    # 编码器一步 = 0.0879°，所以 2 步 ≈ 0.18° 大概是甜点，待实测。
+    pitch_kp: float = 0.0            # 0 = 跟 kp 相同
+    pitch_ki: float = 0.0            # 0 = 跟 ki 相同
+    pitch_deadband_deg: float = 0.3  # = 3.4 个编码器步
+    pitch_corr_limit_deg: float = 8.6
+    # ---- 挂载工具（夹具 + 长杆之类）----
+    # 偏置写在法兰坐标系里：along 沿第三节方向，perp 垂直于它。
+    # **这两个数不进控制回路。** 固件的 T:1041 要的是法兰坐标，而姿态恒定时
+    # 工具偏置是个常向量，所以杆尖的位移严格等于法兰的位移 —— 轨迹一个字都不用改。
+    # 它们只影响两件事：
+    #   1) 报告和统计要按**杆尖**算。法兰的 dz 会低估杆尖的高度误差，
+    #      差的就是"俯仰角误差 × perp 力臂"。实测俯仰抖动 0.082°，
+    #      perp=250mm 时杆尖多出 0.36mm 的高度抖动，比法兰自己的 0.25mm 还大。
+    #   2) 起始姿态怎么选。同样的杆尖位置，法兰半径可以小很多（臂收着），
+    #      而抖动的量化噪声底 ∝ 法兰半径。见 kinematics.suggest_start_pose。
+    tool_along: float = 0.0
+    tool_perp: float = 0.0
     # ---- 连续往复 ----
     cycles: int = 1                 # 前伸-停留-返回 循环多少次
     cycle_pause_s: float = 0.5      # 每个循环之间的间隔
@@ -131,10 +221,24 @@ class ReachConfig:
     probe_first: bool = False
     probe_vel: float = 25.0         # 探测阶段速度 mm/s
     probe_margin: float = 0.98      # 正式阶段取"安全极限"的这个比例
-    # 抗指令饱和：够不着时不让指令位置一路跑到前面去
+    # 抗指令饱和：够不着时不让指令位置一路跑到前面去。
+    #
+    # **阈值必须明显大于"正常"的跟踪滞后，否则它会一直触发。** 踩过一次：
+    # v4 把速度前馈关掉之后（lag_ff=0，为了降抖动），正常滞后从 1~2mm 涨到
+    # ~12mm，而阈值正好是 max(12, v×0.35)=12mm —— 结果前伸段 83~95% 的拍
+    # 都在触发，每拍都把带量化噪声的 s_meas 抄进轨迹指令。表现就是
+    # **前伸明显比回缩抖**（回缩这段代码不生效）：指令粗糙度 0.043 vs 0.000mm。
+    #
+    # 正常滞后 ≈ v·τ（τ≈0.31s）再加 EMA 的滞后，所以阈值按 v×0.8 给，
+    # 大约是正常滞后的两倍余量。"够不着"本来也不该靠这个判据 ——
+    # 那是堵转检测（比速度）的活，见 FINDINGS。
     anti_windup: bool = True
-    windup_limit: float = 12.0      # mm，指令允许超前实测的基础量
-    lag_allow_s: float = 0.35       # 再额外允许这么多秒的速度滞后（v*该值）
+    windup_limit: float = 25.0      # mm，指令允许超前实测的基础量
+    lag_allow_s: float = 0.80       # 再额外允许这么多秒的速度滞后（v*该值）
+    # 真触发时也不要"snap 到实测位置"——那等于把测量噪声灌进指令。
+    # 改成限速往回拉：每秒最多拉 resync_rate_scale × max_vel。
+    # 真堵转时超前量以 max_vel 的速度增长，所以 3 倍足够追上。0 = 旧的 snap 行为。
+    resync_rate_scale: float = 3.0
     # 末端俯仰取哪个反馈字段（见 README"俯仰字段"一节）
     #   "tit" = 末端绝对倾角（默认，T:1041 的 t 参数是末端 Pitch）
     #   "t"   = 反馈里的 t（如果实测发现是它才对，就切到这个）
@@ -181,6 +285,50 @@ PRESETS = {
         "probe_first": True, "probe_vel": 60.0, "probe_margin": 0.98,
         "use_z_guard": True, "z_hard": 15.0, "z_tol": 2.0,
         "settle_s": 3.0, "plane_tol": 60.0, "cycles": 1,
+    },
+    "v4": {
+        "_desc": "以\"中段不抖\"为目标调出来的一档。终点由 kinematics 按起始姿态算"
+                 "（几何极限×比例），不再探测；下垂前馈降阶成直线、速度前馈关掉、"
+                 "闭环放软，靠近极限不再微调。真机 4 组×5 遍：中段总抖动 0.313mm"
+                 "（原 0.547），指令 z 粗糙度 0.021（原 0.273），中段 |dz|max 1.97mm",
+        "profile": "ruckig", "max_acc": 100.0, "max_jerk": 400.0,
+        "rate_hz": 25.0, "fb_divisor": 2,
+        "lock_axes": True, "lock_base": True, "lock_pitch": True,
+        # 闭环放软：死区 1.2mm 而不是 0.4。死区小的时候 corr_z 会在半个编码器
+        # 步长上来回微调，舵机跟着在两个整数位置之间跳，实测反而更抖。
+        "kp": 0.25, "ki": 1.6, "corr_limit": 45.0, "deadband_mm": 1.2,
+        "ema_alpha": 0.20,
+        # 速度前馈关掉。s_out = s_cmd + v·τ 会把逐拍重规划的速度纹波乘 τ 搬进
+        # 位置指令，实测 s 方向抖动 0.409 -> 0.114mm（τ=0/0.15/0.25 单调变差）。
+        # 代价只是匀速段落后 v·τ≈15mm，而这是纯时间平移：刹停+停留期间舵机
+        # 会追平，终点精度不受影响（实测停留末 229.3mm vs 指令 228.8mm）。
+        "lag_ff_auto": False, "lag_ff": 0.0,
+        # 下垂前馈降阶成一条直线。学到的 5mm 分箱表是锯齿状的（逐箱跳变最大
+        # 3.16mm），直接当前馈用就是中段抖动的主要来源。降阶之后逐 5mm 只跳
+        # 0.1mm，指令 z 粗糙度 0.271 -> 0.065。降阶在**应用侧**做，存盘仍存原始
+        # 曲线，所以在线学习照常继续，而且不再自我放大。
+        "droop_ff": True, "droop_learn": True, "droop_src": "cmd",
+        "droop_fit": "linear", "droop_lr": 0.35,
+        # 靠近极限不再微调（用户明确允许这一段抖）。实测尾段 |dz| 从 3.26 降到
+        # 1.47mm —— 不微调反而更好，因为那一段 PI 是在追一个它压不住的下垂。
+        "corr_freeze_frac": 0.85,
+        # 俯仰（姿态保持）：死区 0.18° = 2 个编码器步，ki 加倍。
+        # 真机 6 组×5 遍实测（tune 的 pitch 阶段，按姿态误差排名）：
+        # 死区 0.30°(基准) -> 姿态|Δ|max 0.527°；0.18° -> 0.439°；0.09°/0 -> 0.352°。
+        # 到 0.352°（4 个编码器步）就到底了，再缩死区没用。
+        # 选 0.18°+ki加倍 而不是 0.09°：同样的 0.352° 最大误差，但姿态抖动更低
+        # （0.0430° vs 0.0512°）、杆尖 |dz|max 更低（1.22 vs 1.37mm）、方差只有一半。
+        "pitch_deadband_deg": 0.18, "pitch_ki": 3.2, "pitch_kp": 0.0,
+        # 碰撞检测：阈值 300（实测正常峰值 135），连续 2 个新反馈帧超阈值就判定，
+        # 就地停 + 回退 3mm，然后 30mm/s 沿原路退回起点。
+        "use_load_limit": True, "load_limit": 300, "collide_ticks": 2,
+        "collide_backoff_mm": 3.0, "collide_hold_s": 0.4, "retrace_vel": 30.0,
+        # 这两个是试过之后否掉的，写在这里防止有人再走一遍
+        "pi_on_fresh": False, "corr_slew": 0.0,
+        "probe_first": False,       # 终点由几何算出来，不用探
+        "use_z_guard": True, "z_hard": 15.0, "z_tol": 2.0,
+        "leadin_mm": 25.0, "leadin_vel": 15.0, "leadin_settle_s": 3.0,
+        "settle_s": 3.0, "plane_tol": 60.0, "dwell_s": 0.5, "cycles": 1,
     },
 }
 
@@ -276,6 +424,15 @@ class HorizontalReach:
         self.final_rate = cfg.rate_hz  # 自适应之后的控制频率
         self._droop_bins = {}         # {行程分箱: 需要的 z 补偿 mm}
         self._droop_ready = False     # 曲线是否已经可用于前馈
+        self._corr_hold = {}          # 上一拍实际用的修正量（斜率限幅/冻结要用）
+        self.corr_frozen = False      # 是否已经进入"靠近极限、不再微调"的区间
+        # corr_slew 的单位是"末端 mm/拍"。z/y 本来就是 mm，θ 和俯仰是弧度，
+        # 要按 1/半径 折算成同一个物理量，否则同一个数字对不同轴意义完全不同。
+        self._slew_scale = {}
+        # 来路面包屑：[(行程, corr_z, corr_th, corr_t)]，按行程单调递增。
+        # 撞上之后就照着它倒着走回去 —— 这条路刚刚走过，是已知没有障碍的。
+        self._trail = []
+        self.collision = None         # 撞上了就是一个描述 dict
 
     # ------------------------------------------------------------ 对外接口
 
@@ -291,6 +448,10 @@ class HorizontalReach:
         self.cycle = 1
         self.probe_limit = self.probe_safe = 0.0
         self.worst_dz = self.main_start = 0.0
+        self._corr_hold = {}
+        self.corr_frozen = False
+        self._trail = []
+        self.collision = None
         # 下垂曲线跨次运行保留：连续往复时越跑越准，重新 start() 不该丢掉
         self._thread = threading.Thread(target=self._run, name="reach", daemon=True)
         self._thread.start()
@@ -452,8 +613,50 @@ class HorizontalReach:
 
     @property
     def droop_table(self):
-        """按行程排序的下垂曲线 [(mm, 需要的补偿 mm)]。"""
+        """按行程排序的下垂曲线 [(mm, 需要的补偿 mm)]。学到什么样就是什么样。"""
         return [(b * self.cfg.droop_bin, v) for b, v in sorted(self._droop_bins.items())]
+
+    def droop_applied(self):
+        """真正用于前馈的曲线：按 `droop_fit` / `droop_smooth` 降阶之后的版本。
+
+        学到的原始分箱是锯齿状的（5mm 一箱、lr=0.35 在线更新），直接当前馈用
+        会把锯齿印到指令 z 上 —— 实测这是中段抖动的主要来源。这里在**应用侧**
+        降阶：存盘仍然存原始曲线，所以学习过程不受影响，也不会自我强化。
+        """
+        cfg = self.cfg
+        tbl = self.droop_table
+        if not tbl:
+            return tbl
+        mode = cfg.droop_fit
+        if mode in ("const", "linear"):
+            pts = [(s, v) for s, v in tbl if s >= cfg.droop_fit_min_mm] or tbl
+            if mode == "const" or len(pts) < 3:
+                c = sum(v for _, v in pts) / len(pts)
+                # 常数模型：两个端点就够表达一条水平线
+                return [(tbl[0][0], c), (tbl[-1][0], c)]
+            n = len(pts)
+            sx = sum(s for s, _ in pts)
+            sy = sum(v for _, v in pts)
+            sxx = sum(s * s for s, _ in pts)
+            sxy = sum(s * v for s, v in pts)
+            den = n * sxx - sx * sx
+            if abs(den) < 1e-9:
+                c = sy / n
+                return [(tbl[0][0], c), (tbl[-1][0], c)]
+            k = (n * sxy - sx * sy) / den
+            b = (sy - k * sx) / n
+            s0, s1 = tbl[0][0], tbl[-1][0]
+            return [(s0, b + k * s0), (s1, b + k * s1)]
+        w = int(cfg.droop_smooth)
+        if w > 1 and len(tbl) >= 3:
+            vals = [v for _, v in tbl]
+            half = w // 2
+            sm = []
+            for i in range(len(vals)):
+                a, b = max(0, i - half), min(len(vals), i + half + 1)
+                sm.append(sum(vals[a:b]) / (b - a))
+            return [(s, v) for (s, _), v in zip(tbl, sm)]
+        return tbl
 
     def save_droop(self, path):
         """把学到的下垂曲线存下来，下次可以直接载入，省掉第一趟的摸索。"""
@@ -510,6 +713,62 @@ class HorizontalReach:
             return v0
         return v0 + (v1 - v0) * (s - s0) / (s1 - s0)
 
+    # ------------------------------------------------------------ 碰撞检测
+
+    @property
+    def trail(self):
+        """来路：[(行程 mm, corr_z, corr_th, corr_t)]，按行程单调。"""
+        return list(self._trail)
+
+    def _trail_add(self, s, corr):
+        """记一个面包屑。只在行程**前进**时记，所以这张表天然单调。
+
+        为什么按行程分箱而不是按时间记：退回的时候我们要的是"走到这个位置时
+        该给多少修正"，而不是"第几拍该给多少"。按行程索引就能用任意速度退回，
+        路径还是同一条。
+        """
+        if self._trail and s <= self._trail[-1][0] + self.cfg.trail_bin:
+            return
+        self._trail.append((float(s), corr.get("z", 0.0),
+                            corr.get("th", 0.0), corr.get("t", 0.0)))
+
+    def _trail_at(self, s):
+        """在来路上按行程插值出当时用的修正量。超出范围取端点。"""
+        t = self._trail
+        if not t:
+            return {}
+        if s <= t[0][0]:
+            e = t[0]
+        elif s >= t[-1][0]:
+            e = t[-1]
+        else:
+            lo, hi = 0, len(t) - 1
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                if t[mid][0] <= s:
+                    lo = mid
+                else:
+                    hi = mid
+            a, b = t[lo], t[hi]
+            u = (s - a[0]) / (b[0] - a[0]) if b[0] != a[0] else 0.0
+            e = (s,) + tuple(a[i] + (b[i] - a[i]) * u for i in (1, 2, 3))
+        return {"z": e[1], "th": e[2], "t": e[3]}
+
+    def _load_peak(self, fb):
+        """返回 (最大负载的关节, 负载值)，只看在总线上的四个轴。
+
+        跳过 torswitch=0 的关节：不在机的舵机负载字段是垃圾值，
+        这台机器拆了 roll 和夹爪，不跳过就会一直误报。
+        """
+        worst, name = 0.0, ""
+        for j in GUARD_JOINTS:
+            if int(fb.get(TORQ_KEY[j], 1) or 0) == 0:
+                continue
+            v = fb.get(LOAD_KEY[j])
+            if isinstance(v, (int, float)) and abs(v) > worst:
+                worst, name = abs(float(v)), j
+        return name, worst
+
     def _check_limits(self, fb, s_cmd, s_meas, sat_ticks, lead, rates=None, t_brake=0.0,
                       dz=0.0, dz_rate=0.0, z_trip=False):
         """返回停止原因，没到极限就返回 None。
@@ -549,11 +808,10 @@ class HorizontalReach:
             return (f"末端不再前进（实测速度掉到指令的 {cfg.stall_frac * 100:.0f}% 以下，"
                     f"持续 {sat_ticks} 拍，超前 {lead:.1f}mm），逆解已经够不着了")
 
-        if cfg.use_load_limit:
-            for name, key in LOAD_KEY.items():
-                v = fb.get(key)
-                if isinstance(v, (int, float)) and abs(v) > cfg.load_limit:
-                    return f"{name} 负载 {v} 超过阈值 {cfg.load_limit}", err_ticks
+        # 负载超限**不在这里处理**。这个函数的返回值会走"平滑刹停"那条路，
+        # 而刹停是继续往前走一段再停 —— 撞上东西的时候这正好是最不该做的事。
+        # 碰撞有自己的通路：就地停 -> 沿原路退回，见主循环里的碰撞检测。
+        # （这里原来还多返回了一个未定义的 err_ticks，真触发就是 NameError。）
 
         dz = abs(float(fb["z"]) - self.home.z)
         if dz > cfg.plane_tol:
@@ -579,6 +837,9 @@ class HorizontalReach:
     def _run(self):
         cfg = self.cfg
         dt = 1.0 / max(1.0, cfg.rate_hz)
+        # 这一趟的终点（由起始姿态的几何极限算出来）和安全上限是两个量，
+        # stroke_mm 没给就退回旧行为"一直走到上限为止"。
+        main_travel = cfg.stroke_mm if cfg.stroke_mm > 0 else cfg.max_travel
         try:
             prof = make_profile(cfg.profile, dt, cfg.max_vel, cfg.max_acc, cfg.max_jerk)
         except Exception as exc:
@@ -598,12 +859,17 @@ class HorizontalReach:
         f_lat = EMA(cfg.ema_alpha)
         f_tit = EMA(cfg.ema_alpha)
 
-        pi_z = PI(cfg.kp, cfg.ki, dt, cfg.corr_limit, cfg.deadband_mm)
-        pi_y = PI(cfg.kp, cfg.ki, dt, cfg.corr_limit, cfg.deadband_mm)
-        pi_lat = PI(cfg.kp, cfg.ki, dt, cfg.corr_limit, cfg.deadband_mm)
+        # 只在新反馈帧上更新时，两次更新之间隔了 fb_divisor 拍，ki 的"每秒"
+        # 含义要按真实间隔算，否则积分速度会差这个倍数。
+        dt_pi = dt * cfg.fb_divisor if cfg.pi_on_fresh else dt
+        pi_z = PI(cfg.kp, cfg.ki, dt_pi, cfg.corr_limit, cfg.deadband_mm)
+        pi_y = PI(cfg.kp, cfg.ki, dt_pi, cfg.corr_limit, cfg.deadband_mm)
+        pi_lat = PI(cfg.kp, cfg.ki, dt_pi, cfg.corr_limit, cfg.deadband_mm)
         pi_s = PI(cfg.kp, cfg.ki, dt, cfg.corr_limit, cfg.deadband_mm)
-        # 俯仰的误差和输出都是弧度，限幅 0.15rad ≈ 8.6°，死区 0.3°
-        pi_pitch = PI(cfg.kp, cfg.ki, dt, 0.15, math.radians(0.3))
+        # 俯仰的误差和输出都是弧度。死区/限幅/增益都可单独设（0 = 跟 z 那路相同）。
+        pi_pitch = PI(cfg.pitch_kp or cfg.kp, cfg.pitch_ki or cfg.ki, dt_pi,
+                      math.radians(cfg.pitch_corr_limit_deg),
+                      math.radians(cfg.pitch_deadband_deg))
 
         if cfg.preflight:
             ok, msg = self._preflight()
@@ -618,13 +884,14 @@ class HorizontalReach:
                           f"同时记录下垂曲线", "info")
         else:
             self.on_event(f"开始前伸：算法={cfg.profile}  {cfg.max_vel:.0f}mm/s  "
-                          f"{cfg.rate_hz:.0f}Hz  行程上限 {cfg.max_travel:.0f}mm", "info")
+                          f"{cfg.rate_hz:.0f}Hz  终点 {main_travel:.1f}mm"
+                          f"（安全上限 {cfg.max_travel:.0f}mm）", "info")
         if cfg.leadin_mm > 0:
             self.on_event(f"起步整定：慢速走 {cfg.leadin_mm:.0f}mm 释放静摩擦，"
                           f"等末端回到 ±{cfg.z_tol:.1f}mm 再开始正式前伸", "info")
         prof, target_s = self._begin_stroke(
             prof, dt, cfg.probe_vel if cfg.probe_first else cfg.max_vel,
-            cfg.max_travel, 0.0)
+            main_travel, 0.0)
 
         sat_ticks = 0
         dwell_until = 0.0
@@ -653,8 +920,14 @@ class HorizontalReach:
         z_ticks = 0
         extend_t0 = time.perf_counter()
         motion = 0.0                 # 运动强度 0~1，用来给下垂前馈渐入渐出
+        z_ff = 0.0                   # 下垂前馈量；非更新拍沿用上一拍的值
         leadin_until = 0.0
         main_vel = cfg.max_vel
+        load_ticks = 0               # 负载连续超阈值的新反馈帧数
+        resync_ticks = 0             # 抗饱和触发了多少拍（正常应该接近 0）
+        collide_until = 0.0          # 碰撞后原地保持到什么时候
+        retrace_t0 = 0.0             # 开始沿原路退回的时刻
+        retrace_settle = 0.0         # 退回指令到位后再等手臂跟上的截止时刻
 
         next_tick = time.perf_counter()
         while not self._abort.is_set():
@@ -762,8 +1035,106 @@ class HorizontalReach:
             else:
                 sat_ticks = 0
 
+            # ---- 碰撞检测 ----
+            # 判据：任一在机关节的负载连续 collide_ticks 个**新反馈帧**超过阈值。
+            # 只数新帧：反馈比控制慢，重复帧会让 2 帧的去抖变成 1 帧，等于没去抖。
+            load_name, load_now = self._load_peak(fb)
+            if cfg.use_load_limit and fresh:
+                if load_now > cfg.load_limit:
+                    load_ticks += 1
+                else:
+                    load_ticks = 0
+            hit = (cfg.use_load_limit and load_ticks >= cfg.collide_ticks
+                   and self.phase in (PHASE_LEADIN, PHASE_EXTEND, PHASE_BRAKE))
+            # 回程 / 停留时撞上就只能就地停住：这时候"沿原路退回"的方向
+            # 就是刚才撞过来的方向，退回去等于再撞一次。
+            if (cfg.use_load_limit and load_ticks >= cfg.collide_ticks
+                    and self.phase in (PHASE_DWELL, PHASE_RETURN, PHASE_SETTLE)):
+                self.collision = {
+                    "joint": load_name, "load": load_now, "limit": cfg.load_limit,
+                    "phase": self.phase, "s_meas": s_meas, "s_cmd": prof.pos,
+                    "s_hold": s_meas, "t": time.time() - t_start,
+                }
+                self.stop_reason = (f"碰撞（{self.phase}阶段）：{load_name} 负载 "
+                                    f"{load_now:.0f} 超过阈值 {cfg.load_limit}，"
+                                    f"在行程 {s_meas:.1f}mm 处")
+                self.on_event(self.stop_reason, "error")
+                self.on_event("回程途中碰撞，沿原路退回会再撞一次，"
+                              "只做就地停住并保持扭矩", "warn")
+                self._abort.set()
+                break
+            if hit:
+                # 立刻钉在**实测**位置往回一点。不能用 prof.stop_target()：
+                # 那是"再往前走一段再停"，而且指令本来就领先实测 v·τ≈16mm
+                # （v4 关掉了速度前馈），照指令停等于再往障碍物里怼 16mm。
+                s_hold = max(0.0, s_meas - cfg.collide_backoff_mm)
+                # 撞上也算"走到了这里"，调用方要能知道走了多远
+                self.reached, self.reached_cmd = s_meas, prof.pos
+                self.collision = {
+                    "joint": load_name, "load": load_now,
+                    "limit": cfg.load_limit, "phase": self.phase,
+                    "s_meas": s_meas, "s_cmd": prof.pos, "s_hold": s_hold,
+                    "t": time.time() - t_start,
+                }
+                self.stop_reason = (f"碰撞：{load_name} 负载 {load_now:.0f} 超过阈值 "
+                                    f"{cfg.load_limit}（连续 {load_ticks} 帧），"
+                                    f"在行程 {s_meas:.1f}mm 处")
+                self.on_event(self.stop_reason, "error")
+                self.on_event(f"就地停住（{prof.pos:.1f} -> {s_hold:.1f}mm，"
+                              f"回退 {cfg.collide_backoff_mm:.1f}mm），"
+                              f"保持 {cfg.collide_hold_s:.1f}s 后沿原路退回", "warn")
+                prof = make_profile(cfg.profile, dt, cfg.retrace_vel,
+                                    cfg.max_acc, cfg.max_jerk)
+                prof.reset(s_hold)
+                target_s = s_hold
+                collide_until = time.time() + cfg.collide_hold_s
+                retrace_t0 = 0.0
+                load_ticks = 0
+                self._set_phase(PHASE_COLLIDE)
+
             # ---- 状态机 ----
-            if self.phase == PHASE_LEADIN:
+            if self.phase == PHASE_COLLIDE:
+                # 原地保持，等运动停下来、负载回落，再开始退
+                target_s = prof.pos
+                if time.time() >= collide_until:
+                    n_trail = len(self._trail)
+                    self.on_event(f"开始沿原路退回起点：来路 {n_trail} 个记录点，"
+                                  f"{cfg.retrace_vel:.0f}mm/s（开环重放来路的修正量，"
+                                  f"闭环不参与）", "info")
+                    target_s = 0.0
+                    retrace_t0 = time.perf_counter()
+                    self._set_phase(PHASE_RETRACE)
+
+            elif self.phase == PHASE_RETRACE:
+                target_s = 0.0
+                # 退的过程中负载还压不下来 = 真卡住了，别硬拽
+                if (cfg.use_load_limit and load_now > cfg.load_limit
+                        and retrace_t0 and
+                        time.perf_counter() - retrace_t0 > cfg.collide_stuck_s):
+                    self.on_event(
+                        f"已经退了 {cfg.collide_stuck_s:.1f}s，{load_name} 负载仍有 "
+                        f"{load_now:.0f}（阈值 {cfg.load_limit}），判定卡住，"
+                        f"停止并原地保持扭矩", "error")
+                    self.stop_reason += "；退回时仍然卡住"
+                    self._abort.set()
+                    break
+                if prof.at_rest(0.0, pos_tol=0.8, vel_tol=1.5):
+                    # 指令到 0 不等于手臂到 0：舵机滞后 τ≈0.31s，30mm/s 下还差
+                    # 约 9mm。跟正常回程一样要多保持一会，等它真的走回来，
+                    # 不然停下来时手臂还悬在外面十毫米。
+                    if retrace_settle == 0.0:
+                        retrace_settle = time.time() + max(1.0, cfg.settle_s)
+                    home_ok = abs(s_meas) < 2.0
+                    if home_ok or time.time() >= retrace_settle:
+                        self.on_event(f"已退回起点：实测行程 {s_meas:.2f}mm，"
+                                      f"z 偏差 {dz:+.2f}mm"
+                                      + ("" if home_ok else "（等待超时）")
+                                      + "。碰撞后不再继续后续轮次。",
+                                      "ok" if home_ok else "warn")
+                        self._set_phase(PHASE_COLLIDE)
+                        break
+
+            elif self.phase == PHASE_LEADIN:
                 if self._stop_req.is_set() or self._abort.is_set():
                     target_s = prof.stop_target()
                     self.stop_reason = "整定阶段被用户停止"
@@ -903,7 +1274,7 @@ class HorizontalReach:
                         # 每轮都重新整定：回到原位停住之后静摩擦又回来了
                         main_t = (self.probe_safe * cfg.probe_margin
                                   if cfg.probe_first and self.probe_safe > 0
-                                  else cfg.max_travel)
+                                  else main_travel)
                         prof, target_s = self._begin_stroke(
                             prof, dt, cfg.max_vel, main_t, s_meas)
                     else:
@@ -919,7 +1290,14 @@ class HorizontalReach:
                 # 用固定阈值会在高速段把正常的滞后当成饱和给钳掉。
                 lag_allow = max(cfg.windup_limit, v_cmd_now * cfg.lag_allow_s)
                 if lead > lag_allow:
-                    prof.resync(s_meas + lag_allow)
+                    want = s_meas + lag_allow
+                    if cfg.resync_rate_scale > 0:
+                        # 限速往回拉，而不是 snap 到实测值：snap 会把 s_meas 的
+                        # 量化噪声逐拍抄进指令（这就是"前伸比回缩抖"的来源）。
+                        step_back = cfg.resync_rate_scale * cfg.max_vel * dt
+                        want = max(want, prof.pos - step_back)
+                    prof.resync(want)
+                    resync_ticks += 1
                     if self.phase == PHASE_BRAKE:
                         target_s = min(target_s, prof.pos)
 
@@ -927,28 +1305,94 @@ class HorizontalReach:
             s_cmd, v_cmd, a_cmd = prof.step(target_s)
 
             # ---- 闭环修正 ----
+            # 这一段是"中段抖动"的主战场：corr 每拍都会加到下发的 z / θ 上，
+            # 所以 corr 自己抖多少，末端就跟着抖多少（实测两者带通 RMS 几乎相等）。
+            # 三道闸门按顺序作用：只在有新数据时更新 -> 靠近极限就冻结 -> 斜率限幅。
             corr = {}
-            if cfg.lock_axes:
-                # PI 而不是纯 P：重力下垂是个恒定偏置，纯 P 只能补掉 kp/(1+kp)。
-                # 第二趟还会叠加探测阶段学到的下垂前馈，PI 只需要修残差。
-                # 需要的补偿在"运动中"和"静止"是两回事：静摩擦在停住时又把手臂
-                # 撑住了。所以前馈按速度渐入渐出，停留时不会把末端顶上去。
-                motion = clamp(abs(v_cmd) / max(1.0, 0.25 * min(main_vel, cfg.max_vel)),
-                           0.0, 1.0)
-                z_ff = 0.0
-                if cfg.droop_ff and self._droop_ready:
-                    z_ff = self._interp(self.droop_table, max(0.0, s_meas)) * motion
-                corr["z"] = clamp(z_ff + pi_z.update(self.home.z - z_meas),
-                                  -cfg.corr_limit, cfg.corr_limit)
-                if cfg.axis_mode == "x":
-                    corr["y"] = pi_y.update(self.home.y - y_meas)
-            if cfg.axis_mode == "radial" and cfg.lock_base:
-                # 在"侧向 mm"上做闭环再换算成角度：lat ≈ r·Δθ，
-                # 这样死区和限幅的单位始终是末端的实际偏移量，与半径无关。
-                r_now = max(50.0, self.home.radius + max(0.0, s_meas))
-                corr["th"] = pi_lat.update(-lat_meas) / r_now
-            if cfg.lock_pitch:
-                corr["t"] = pi_pitch.update(self.home.t - pitch_meas)
+            hold = self._corr_hold
+            if self.phase in (PHASE_COLLIDE, PHASE_RETRACE):
+                # 撞上之后不再让闭环参与：它会顶着障碍物越修越用力。
+                # 修正量直接从来路上按行程重放 —— 这条路刚刚走过，是已知安全的。
+                # 来路是空的（还没走出第一个分箱就撞了）就退化成保持当前修正量。
+                corr = self._trail_at(max(0.0, s_cmd)) or {
+                    k: v for k, v in hold.items() if k in ("z", "y", "th", "t")}
+                if not cfg.lock_pitch:
+                    corr.pop("t", None)
+                if not (cfg.axis_mode == "radial" and cfg.lock_base):
+                    corr.pop("th", None)
+                if not cfg.lock_axes:
+                    corr.pop("z", None)
+                frozen = True
+                live = False
+                self.corr_frozen = True
+            else:
+                # 用户明确说"靠近极限的范围内允许抖动，而且不需要微调"：
+                # 走过本趟行程的 corr_freeze_frac 之后就把修正量钉住，不再追噪声。
+                span = max(1.0, target_s - self.main_start)
+                frozen = (cfg.corr_freeze_frac > 0 and self.phase == PHASE_EXTEND
+                          and (s_cmd - self.main_start) >= cfg.corr_freeze_frac * span)
+                if frozen and not self.corr_frozen:
+                    self.on_event(f"行程已过 {cfg.corr_freeze_frac * 100:.0f}%"
+                                  f"（{s_cmd:.0f}/{target_s:.0f}mm），进入不微调区间", "info")
+                self.corr_frozen = frozen
+                # 反馈比控制慢，重复帧上再更新一次闭环等于把同一个误差算两遍
+                live = ((fresh or not cfg.pi_on_fresh) and not frozen)
+
+                def _slew(key, value):
+                    """斜率限幅。只用在**闭环**输出上，不限前馈。
+
+                    前馈是光滑的开环量（降阶之后逐 5mm 只跳 0.1mm），我们要它精确
+                    跟上：起步时它要在 0.5s 内从 0 涨到 7mm，限幅一挡就跟不上，
+                    中段开头会留一个几毫米的系统性偏差。噪声在闭环那一半，限那一半就够。
+                    """
+                    prev = hold.get(key)
+                    if prev is not None and cfg.corr_slew > 0:
+                        step = cfg.corr_slew * self._slew_scale.get(key, 1.0)
+                        value = prev + clamp(value - prev, -step, step)
+                    hold[key] = value
+                    return value
+
+                if cfg.lock_axes:
+                    # PI 而不是纯 P：重力下垂是个恒定偏置，纯 P 只能补掉 kp/(1+kp)。
+                    # 第二趟还会叠加探测阶段学到的下垂前馈，PI 只需要修残差。
+                    # 需要的补偿在"运动中"和"静止"是两回事：静摩擦在停住时又把手臂
+                    # 撑住了。所以前馈按速度渐入渐出，停留时不会把末端顶上去。
+                    motion = clamp(abs(v_cmd) / max(1.0, 0.25 * min(main_vel, cfg.max_vel)),
+                                   0.0, 1.0)
+                    if live:
+                        z_ff = 0.0
+                        if cfg.droop_ff and self._droop_ready:
+                            # 查表用哪个行程很关键：s_meas 带量化噪声，噪声乘上锯齿状
+                            # 的表就变成指令抖动；s_cmd 是轨迹生成器给的，光滑。
+                            s_ff = s_cmd if cfg.droop_src == "cmd" else s_meas
+                            z_ff = self._interp(self.droop_applied(),
+                                                max(0.0, s_ff)) * motion
+                        pi_out = _slew("z_pi", pi_z.update(self.home.z - z_meas))
+                        hold["z"] = corr["z"] = clamp(z_ff + pi_out,
+                                                      -cfg.corr_limit, cfg.corr_limit)
+                        if cfg.axis_mode == "x":
+                            hold["y"] = corr["y"] = _slew(
+                                "y_pi", pi_y.update(self.home.y - y_meas))
+                    else:
+                        corr["z"] = hold.get("z", 0.0)
+                        if cfg.axis_mode == "x":
+                            corr["y"] = hold.get("y", 0.0)
+                if cfg.axis_mode == "radial" and cfg.lock_base:
+                    # 在"侧向 mm"上做闭环再换算成角度：lat ≈ r·Δθ，
+                    # 这样死区和限幅的单位始终是末端的实际偏移量，与半径无关。
+                    if live:
+                        r_now = max(50.0, self.home.radius + max(0.0, s_meas))
+                        self._slew_scale["th"] = 1.0 / r_now
+                        corr["th"] = _slew("th", pi_lat.update(-lat_meas) / r_now)
+                    else:
+                        corr["th"] = hold.get("th", 0.0)
+                if cfg.lock_pitch:
+                    if live:
+                        self._slew_scale["t"] = 1.0 / max(
+                            50.0, self.home.radius + max(0.0, s_meas))
+                        corr["t"] = _slew("t", pi_pitch.update(self.home.t - pitch_meas))
+                    else:
+                        corr["t"] = hold.get("t", 0.0)
 
             # ---- 在线学习下垂曲线 ----
             # 记的是"这个位置真正需要多少 z 补偿" = 当前给的补偿 - 还差的那部分：
@@ -959,7 +1403,9 @@ class HorizontalReach:
             # 归一化（除以 motion）在加减速段会把值放大，下一趟在同一位置
             # 以 motion=1 应用就成了双倍补偿，末端会被顶上去几十毫米。
             # 应用时乘 motion 做渐入渐出，学习时就只取 motion≈1 的样本，两边才自洽。
-            if (cfg.droop_learn and cfg.lock_axes
+            # 只在新反馈帧上学：反馈比控制慢，重复帧会让同一个样本被计入多次，
+            # 相当于把学习率悄悄乘上 fb_divisor（和堵转判据踩的是同一个坑）。
+            if (cfg.droop_learn and cfg.lock_axes and fresh
                     and self.phase in (PHASE_EXTEND, PHASE_LEADIN)
                     and s_meas > -5.0 and motion > 0.9):
                 need = corr.get("z", 0.0) - dz
@@ -979,11 +1425,19 @@ class HorizontalReach:
                 tau_est = f_tau.update(
                     clamp((prev_s_out - s_meas) / v_cmd, 0.0, cfg.lag_ff_max))
 
-            s_out = s_cmd + v_cmd * (tau_est if cfg.lag_ff_auto else cfg.lag_ff)
-            if cfg.drive_closed_loop:
-                s_out += pi_s.update(s_cmd - s_meas)
+            if self.phase in (PHASE_COLLIDE, PHASE_RETRACE):
+                # 退回时不加速度前馈：指令必须严格落在来路上，不能因为前馈
+                # 又跑到轨迹前面（撞的方向）去。宁可跟随慢一点。
+                s_out = s_cmd
+            else:
+                s_out = s_cmd + v_cmd * (tau_est if cfg.lag_ff_auto else cfg.lag_ff)
+                if cfg.drive_closed_loop:
+                    s_out += pi_s.update(s_cmd - s_meas)
             # 兜底：无论轨迹生成器出什么问题，绝不把末端指到行程之外
             s_out = clamp(s_out, -0.2 * cfg.max_travel, cfg.max_travel * 1.05 + 20.0)
+            # 撞上之后绝不允许指令再越过判定时那个位置
+            if self.collision:
+                s_out = min(s_out, self.collision["s_hold"])
 
             try:
                 x_cmd, y_cmd, z_cmd, t_cmd = self._send_pose(s_out, corr, fb_due)
@@ -991,6 +1445,9 @@ class HorizontalReach:
                 self.on_event(f"串口发送失败: {exc}", "error")
                 break
             prev_s_out = s_out
+            # 记面包屑：只在往外走的阶段记，退回时不要把退回的轨迹也记进去
+            if self.phase in (PHASE_LEADIN, PHASE_EXTEND):
+                self._trail_add(s_out, corr)
 
             sample = {
                 "t": time.time() - t_start, "phase": self.phase,
@@ -1003,6 +1460,9 @@ class HorizontalReach:
                 "pitch_meas": pitch_meas,
                 "corr_y": corr.get("y", 0.0), "corr_z": corr.get("z", 0.0),
                 "corr_th": corr.get("th", 0.0),
+                # corr_t 以前没记，分析姿态保持时只能从 t_cmd 反推 home.t，很别扭
+                "corr_t": corr.get("t", 0.0),
+                "tit_err_deg": (float(fb.get("tit", 0.0)) - self.home.t) * 180 / math.pi,
                 "theta_meas": self._theta(fb), "lat_meas": lat_meas,
                 "base_dev_deg": (self._theta(fb) - self.home.theta) * 180 / math.pi,
                 "err": s_cmd - s_meas, "v_meas": v_meas, "sat_ticks": sat_ticks,
@@ -1011,6 +1471,11 @@ class HorizontalReach:
                 "s_out": s_out, "tau_est": tau_est or 0.0, "pass_no": self.pass_no,
                 "cycle": self.cycle, "z_ff": z_ff if cfg.lock_axes else 0.0,
                 "dz": dz, "dz_rate": dz_rate, "z_ticks": z_ticks,
+                "frozen": int(frozen), "corr_live": int(live),
+                "load_peak": load_now, "load_ticks": load_ticks,
+                # 抗饱和触发计数。正常运行应该几乎不涨；一直涨说明阈值定低了，
+                # 指令会被实测噪声污染（前伸比回缩抖就是这么来的）。
+                "resync_ticks": resync_ticks,
             }
             for name in GUARD_JOINTS:
                 sample[name] = float(fb.get(FB_KEY[name], 0.0))
@@ -1040,6 +1505,10 @@ class HorizontalReach:
             self.stop_reason = self.stop_reason or "急停"
             self.on_event("急停：已停止运动并原地保持", "error")
             self._set_phase(PHASE_ABORT)
+        elif self.phase == PHASE_COLLIDE:
+            # 撞过了就停在碰撞态，不要盖成"完成" —— 调用方要能区分
+            # "正常跑完"和"撞了之后退回来了"。
+            pass
         elif self.phase != PHASE_DONE:
             self._set_phase(PHASE_DONE)
 
