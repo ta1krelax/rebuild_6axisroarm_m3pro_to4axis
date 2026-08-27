@@ -2,6 +2,19 @@
 
 针对 RoArm-M3 官方开源固件 `RoArm-M3_example_20260701`。
 
+> **代码来源与归属**
+>
+> 本目录下的 `RoArm-M3_config.h` 和 `RoArm-M3_module.h` 是 **Waveshare（微雪电子）**
+> 的固件源码，来自其 wiki 下载区的 `RoArm-M3_example_20260701.zip`，
+> 在此基础上打了本仓库的补丁。原始代码的著作权归 Waveshare 所有。
+>
+> 原包中未附带 LICENSE 文件，源码也没有版权声明，wiki 上称其为"开源程序"。
+> 授权条款不明确，转分发和商用前请自行向 Waveshare 确认。
+>
+> 只想看改动本身的话，`skip-absent-servos.diff` 里就是全部（6 处，约 60 行），
+> 那部分是本仓库的原创内容。原版源码可从
+> <https://www.waveshare.net/wiki/RoArm-M3> 下载区自取。
+
 从总线上拆掉舵机（比如为了减轻末端负载拆掉 roll 和夹爪）之后，固件的反馈率会
 从十几赫兹掉到 **4Hz 左右**，闭环控制基本没法用。这个补丁把不在机上的 ID 从
 总线轮询里去掉，恢复原有吞吐。
