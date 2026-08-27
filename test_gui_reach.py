@@ -79,7 +79,6 @@ def main():
         "dwell_s": "停留时间是任务参数",
         "settle_s": "界面默认开着回位稳定（dataclass 默认 0 是为了兼容老脚本）",
         "joint_limit_frac": "界面用百分数（95），dataclass 用比例（0.95）",
-        "plane_tol": "界面给放宽后的常用值",
         "deadband_mm": "界面留一个中间值，靠预设覆盖",
         "corr_limit": "同上", "ki": "同上",
         "leadin_mm": "同上",
@@ -108,7 +107,9 @@ def main():
             drift.append(f"{k}: dataclass={want!r} 界面={got!r}")
     check("界面默认值和 ReachConfig 一致（白名单之外）", not drift,
           "; ".join(drift))
-    check("白名单里的字段都还存在", all(k in fields for k in DELIBERATE),
+    # 白名单里出现已删字段 = 白名单没跟上重构，也要报出来
+    check("白名单里的字段都还存在（没有漏删的）",
+          all(k in fields for k in DELIBERATE),
           [k for k in DELIBERATE if k not in fields])
     # windup_limit 是那次回归的当事人，单独钉死
     check("windup_limit 没有再分叉",

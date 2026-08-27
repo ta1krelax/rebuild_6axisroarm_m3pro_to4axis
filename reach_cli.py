@@ -31,7 +31,7 @@ _CLI2CFG = {
     "--kp": "kp", "--ki": "ki", "--deadband": "deadband_mm",
     "--corr-limit": "corr_limit", "--ema": "ema_alpha",
     "--windup": "windup_limit", "--lag-ff": "lag_ff",
-    "--z-tol": "z_tol", "--z-hard": "z_hard", "--plane-tol": "plane_tol",
+    "--z-tol": "z_tol", "--z-hard": "z_hard",
     "--load": "load_limit", "--limit": "joint_limit_frac",
     "--stall-frac": "stall_frac", "--stall-ticks": "track_err_ticks",
     "--settle": "settle_s", "--cycles": "cycles",
@@ -49,20 +49,20 @@ _CLI2CFG = {
 
 def build_cfg(a):
     return ReachConfig(
-        axis_mode=a.axis, profile=a.profile, rate_hz=a.rate,
+        profile=a.profile, rate_hz=a.rate,
         fb_divisor=max(1, a.fb_div),
         max_vel=a.vel, max_acc=a.acc, max_jerk=a.jerk,
         max_travel=a.travel, joint_limit_frac=a.limit / 100.0,
         lookahead_brake=not a.no_lookahead,
         track_err_ticks=a.stall_ticks, stall_frac=a.stall_frac,
-        plane_tol=a.plane_tol, load_limit=a.load, use_load_limit=not a.no_load,
+        load_limit=a.load, use_load_limit=not a.no_load,
         collide_ticks=a.collide_ticks, collide_backoff_mm=a.collide_backoff,
         collide_hold_s=a.collide_hold, retrace_vel=a.retrace_vel,
-        ema_alpha=a.ema, lock_axes=not a.no_lock, lock_base=not a.no_lock_base,
-        lock_pitch=a.lock_pitch, drive_closed_loop=a.drive_cl,
+        ema_alpha=a.ema, lock_axes=not a.no_lock,
+        lock_pitch=not a.no_lock_pitch, drive_closed_loop=a.drive_cl,
         kp=a.kp, ki=a.ki, deadband_mm=a.deadband, corr_limit=a.corr_limit,
         anti_windup=not a.no_windup, windup_limit=a.windup,
-        pitch_source=a.pitch, preflight=not a.no_preflight,
+        preflight=not a.no_preflight,
         dwell_s=a.dwell, return_home=not a.no_return,
         lag_ff=a.lag_ff, lag_ff_auto=a.ff_auto, probe_first=a.probe,
         settle_s=a.settle, probe_vel=a.probe_vel, probe_margin=a.probe_margin,
@@ -84,11 +84,6 @@ def main():
     p.add_argument("--port", default=None)
     p.add_argument("--profile", default="scurve",
                    choices=[k for k, _, _ in profile_choices()])
-    p.add_argument("--axis", default="joint",
-                   choices=("joint", "radial", "x"),
-                   help="joint=关节空间直驱（推荐）：PC 端算逆解发 T:102，"
-                        "不走固件笛卡尔通路，也就没有那些拿幻影夹爪尖坐标"
-                        "算的判据")
     p.add_argument("--vel", type=float, default=60.0)
     p.add_argument("--acc", type=float, default=120.0)
     p.add_argument("--jerk", type=float, default=600.0)
@@ -98,7 +93,6 @@ def main():
     p.add_argument("--travel", type=float, default=300.0)
     p.add_argument("--dwell", type=float, default=1.0)
     p.add_argument("--limit", type=float, default=95.0, help="关节可用行程 %%")
-    p.add_argument("--plane-tol", type=float, default=25.0)
     # 碰撞检测：负载超阈值 -> 就地停 -> 沿原路退回起点
     p.add_argument("--load", type=int, default=_d0.load_limit,
                    help="碰撞判定的负载阈值。这台机器正常运动峰值 135，"
@@ -155,12 +149,11 @@ def main():
                    help="走过行程的这个比例后不再微调（0=关闭）")
     p.add_argument("--leadin-vel", type=float, default=_d0.leadin_vel)
     p.add_argument("--leadin-settle", type=float, default=_d0.leadin_settle_s)
-    p.add_argument("--pitch", default="tit", choices=("tit", "t"))
     p.add_argument("--no-return", action="store_true")
     p.add_argument("--no-lookahead", action="store_true")
     p.add_argument("--no-lock", action="store_true")
-    p.add_argument("--no-lock-base", action="store_true")
-    p.add_argument("--lock-pitch", action="store_true")
+    p.add_argument("--no-lock-pitch", action="store_true",
+                   help="关掉姿态闭环（Σ 只靠开环保持）")
     p.add_argument("--drive-cl", action="store_true")
     p.add_argument("--no-windup", action="store_true")
     p.add_argument("--no-preflight", action="store_true")
@@ -197,7 +190,7 @@ def main():
                     overridden.append(f"{field}={val}")
         if overridden:
             print(f"  命令行覆盖预设: {', '.join(overridden)}")
-    home = HomePose.from_feedback(fb, cfg.pitch_source)
+    home = HomePose.from_feedback(fb)
     print("初始位置: " + home.describe())
 
     if args.auto_stroke:
@@ -216,14 +209,10 @@ def main():
                   f"先跑 py kinematics.py 重新标定。")
             arm.close()
             return 2
-        if cfg.axis_mode == "joint":
-            probs, notes = K.check_start_pose_joint(
-                model, home,
-                K.bands_from_limits(
-                    {k: v for k, v in JOINT_LIMITS.items() if k != "base"},
-                    cfg.joint_limit_frac))
-        else:
-            probs, notes = K.check_start_pose(model, home)
+        bands = K.bands_from_limits(
+            {k: v for k, v in JOINT_LIMITS.items() if k != "base"},
+            cfg.joint_limit_frac)
+        probs, notes = K.check_start_pose_joint(model, home, bands)
         for x in notes:
             print("  提示：" + x)
         if probs:
@@ -232,16 +221,9 @@ def main():
                 print("    · " + x)
             arm.close()
             return 2
-        bands = K.bands_from_limits(
-            {k: v for k, v in JOINT_LIMITS.items() if k != "base"},
-            cfg.joint_limit_frac)
-        if cfg.axis_mode == "joint":
-            j = home.joints
-            rep = K.reach_report_joint(model, j["shoulder"], j["elbow"],
-                                       j["wrist"], bands, args.auto_stroke)
-        else:
-            rep = K.reach_report(model, home.radius, home.z, home.tit,
-                                 bands, args.auto_stroke)
+        j = home.joints
+        rep = K.reach_report_joint(model, j["shoulder"], j["elbow"],
+                                   j["wrist"], bands, args.auto_stroke)
         cfg.stroke_mm = min(rep["s_target"], args.travel)
         cfg.max_travel = max(args.travel, cfg.stroke_mm * 1.12)
         print(f"  正解自检 {err:.3f}mm   几何可用行程 {rep['s_geom']:.1f}mm"
@@ -269,11 +251,9 @@ def main():
           f"{'/学习中' if cfg.droop_learn else '/冻结'}  "
           f"冻结阈值 {cfg.corr_freeze_frac:.2f}")
 
-    _model = None
-    if cfg.axis_mode == "joint":
-        import json as _json
-        with open("data/link_model.json", encoding="utf-8") as _fp:
-            _model = K.LinkModel.from_dict(_json.load(_fp))
+    import json as _json
+    with open("data/link_model.json", encoding="utf-8") as _fp:
+        _model = K.LinkModel.from_dict(_json.load(_fp))
     rc = HorizontalReach(arm, home, cfg, JOINT_LIMITS, model=_model,
                          on_event=lambda m, l="info": print(f"  [{l}] {m}", flush=True))
     if a_droop := args.droop_file:
@@ -321,7 +301,7 @@ def main():
             by_cycle.setdefault(s.get("cycle", 1), []).append(s)
         for c, rows in sorted(by_cycle.items()):
             dzs = [r["dz"] for r in rows]
-            lats = [abs(r["lat_meas"]) for r in rows]
+            sigs = [abs(r["sigma_err_deg"]) for r in rows]
             bad = sum(1 for v in dzs if abs(v) > cfg.z_tol)
             # 抖动：相邻两拍高度变化的 RMS，越小越稳
             d1 = [dzs[i + 1] - dzs[i] for i in range(len(dzs) - 1)]
@@ -330,13 +310,13 @@ def main():
                   f"z 偏离 {min(dzs):+6.2f}~{max(dzs):+6.2f}mm  "
                   f"最大 |dz| {max(abs(v) for v in dzs):5.2f}mm  "
                   f"超差 {bad:3d}拍({100 * bad / len(rows):4.1f}%)  "
-                  f"逐拍抖动RMS {rms:5.3f}mm  侧向最大 {max(lats):4.2f}mm")
+                  f"逐拍抖动RMS {rms:5.3f}mm  姿态最大偏差 {max(sigs):5.3f}°")
     if st:
         print(f"  前伸段 {st['n']} 拍   跟踪误差 均值 {st['err']['mean']:6.2f} σ {st['err']['std']:5.2f} "
               f"峰峰 {st['err']['pp']:6.2f} mm")
-        print(f"  z 偏差   均值 {st['z']['mean']:6.2f} σ {st['z']['std']:5.2f} 峰峰 {st['z']['pp']:6.2f} mm")
-        print(f"  侧向     峰峰 {st['lat']['pp']:5.2f} mm    base 角 峰峰 {st['base']['pp']:.3f}°"
-              f"    末端倾角 峰峰 {st['tit']['pp']:.2f}°")
+        print(f"  腕心高度 均值 {st['z']['mean']:6.2f} σ {st['z']['std']:5.2f} 峰峰 {st['z']['pp']:6.2f} mm")
+        print(f"  base 关节 峰峰 {st['base']['pp']:.4f}°"
+              f"    姿态 Σ 峰峰 {st['tit']['pp']:.3f}°")
         # 只统计最后一趟的最后一轮：不但两趟之间有跳变，**连续往复的两轮之间
         # 也有**（上一轮结束在 230mm、下一轮从 20mm 重新开始）。跨界的那个
         # 二阶差分是 -200mm 量级，一个点就能把 σ 拉到 20mm，读出来完全是假的。

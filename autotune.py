@@ -60,21 +60,19 @@ _MODEL = [None]        # 连杆模型，make_plan 里填进来，run_trial 报�
 def base_config(args, stroke):
     """所有试验共用的底子。只有被 overrides 显式改掉的项才会不同。"""
     return dict(
-        axis_mode=args.axis,
         rate_hz=args.rate, fb_divisor=args.fb_div,
         max_vel=args.vel, max_acc=100.0, max_jerk=400.0,
         stroke_mm=stroke,
         # 安全上限留 12% 余量：终点已经是几何极限的 70%，这里只是兜底
         max_travel=stroke * 1.12,
         joint_limit_frac=args.limit_frac,
-        lock_axes=True, lock_base=True, lock_pitch=True,
+        lock_axes=True, lock_pitch=True,
         kp=0.25, ki=1.6, corr_limit=45.0, deadband_mm=0.4,
         ema_alpha=0.35,
         lag_ff_auto=True, lag_ff=0.30,
         droop_ff=True, droop_learn=False,
         probe_first=False,                 # 终点是算出来的，不用探
         use_z_guard=True, z_hard=15.0, z_tol=2.0,
-        plane_tol=60.0,
         leadin_mm=args.leadin, leadin_vel=15.0, leadin_settle_s=3.0,
         dwell_s=0.5, settle_s=3.0, return_home=True,
         cycles=1, preflight=False,
@@ -187,11 +185,7 @@ def make_plan(arm, args, log):
     # 末端朝下（装了转接座）是正常工况。
     bands = K.bands_from_limits(
         {k: v for k, v in JOINT_LIMITS.items() if k != "base"}, args.limit_frac)
-    if args.axis == "joint":
-        probs, notes = K.check_start_pose_joint(model, home, bands)
-    else:
-        probs, notes = K.check_start_pose(model, home,
-                                          tit_note_deg=args.tit_note_deg)
+    probs, notes = K.check_start_pose_joint(model, home, bands)
     for x in notes:
         log("  提示：" + x, "warn")
     if probs:
@@ -199,12 +193,9 @@ def make_plan(arm, args, log):
                          + "\n".join("  · " + x for x in probs)
                          + "\n  先调好姿态：手动摆，或者用 --goto R,Z,0 挪过去。")
 
-    if args.axis == "joint":
-        j2 = home.joints
-        rep = K.reach_report_joint(model, j2["shoulder"], j2["elbow"], j2["wrist"],
-                                   bands, args.frac)
-    else:
-        rep = K.reach_report(model, home.radius, home.z, home.tit, bands, args.frac)
+    j2 = home.joints
+    rep = K.reach_report_joint(model, j2["shoulder"], j2["elbow"], j2["wrist"],
+                               bands, args.frac)
     stroke = min(rep["s_target"], args.travel_cap)
     if args.sim:
         stroke = min(args.travel_cap, 200.0)   # 仿真的连杆参数不是这一套
@@ -542,9 +533,6 @@ def main():
     p.add_argument("--reuse-droop", action="store_true", help="warmup 从已有曲线接着学")
     p.add_argument("--profile", default=None, help="round2 用哪个方法（默认读 round1 结果）")
     p.add_argument("--carry", default="", help="round2 的公共叠加项，JSON")
-    p.add_argument("--axis", default="joint",
-                   choices=("joint", "radial", "x"),
-                   help="joint=关节空间直驱（推荐）")
     p.add_argument("--rank-by", default="jitter",
                    choices=("jitter", "tit_err_max", "jit_dz", "dz_max"),
                    help="按哪个指标排名。调姿态保持时用 tit_err_max")

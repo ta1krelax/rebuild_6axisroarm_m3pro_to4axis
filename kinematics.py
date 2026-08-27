@@ -373,43 +373,6 @@ def calibrate_from_csv(paths, stride=7, verbose=False):
 
 # ------------------------------------------------------- 水平前伸可用行程
 
-def max_horizontal_reach(model, r0, z0, tit0, bands, limit=600.0,
-                         tol=0.05, elbow_up=None):
-    """保持高度 z0、末端倾角 tit0 不变，半径最多能从 r0 涨到多少。
-
-    `bands` = {"shoulder": (lo,hi), "elbow": (lo,hi), "wrist": (lo,hi)}，
-    已经按 joint_limit_frac 缩过的可用区间（弧度）。
-
-    返回 (最大行程 mm, 卡住的原因)。可行性关于半径单调，所以二分就够。
-    """
-    def feasible(s):
-        sol = model.ik_plane(r0 + s, z0, tit0, elbow_up)
-        if sol is None:
-            return False, "逆解够不着（连杆已伸直）"
-        for name, q in zip(("shoulder", "elbow", "wrist"), sol):
-            lo, hi = bands[name]
-            if not (lo <= q <= hi):
-                return False, (f"{name} 出界（{math.degrees(q):.1f}°，可用 "
-                               f"{math.degrees(lo):.1f}°~{math.degrees(hi):.1f}°）")
-        return True, ""
-
-    ok0, why0 = feasible(0.0)
-    if not ok0:
-        return 0.0, f"起始姿态本身就不可行：{why0}"
-    ok_hi, why_hi = feasible(limit)
-    if ok_hi:
-        return limit, f"到搜索上限 {limit:.0f}mm 仍可行"
-    lo, hi, why = 0.0, limit, why_hi
-    while hi - lo > tol:
-        mid = 0.5 * (lo + hi)
-        ok, w = feasible(mid)
-        if ok:
-            lo = mid
-        else:
-            hi, why = mid, w
-    return lo, why
-
-
 # 抖动预测用的两个经验系数，都是真机量出来的（data/run_v4_3cycles.csv，
 # 中段 0.5~3Hz 带通 RMS，50mm/s）。见 FINDINGS 的"抖动的最终去处"和
 # "杆长把姿态抖动放大成杆尖位移"两节。
@@ -464,79 +427,6 @@ def predict_tip_jitter(model, tit, r_flange_mid, tool=NO_TOOL):
                         ("法兰位移" if fl > 1.3 * tp else "两者相当")}
 
 
-def suggest_start_pose(model, want_stroke, tool=NO_TOOL, bands=None,
-                       tit_range=(-100.0, 100.0), tit_step=5.0,
-                       z_range=(20.0, 260.0), z_step=10.0,
-                       frac=0.70, margin_deg=8.0, min_radius=80.0):
-    """扫一遍起始姿态，按"预测的杆尖抖动"从小到大排。
-
-    约束：几何可用行程 ≥ want_stroke / frac（也就是 frac 之后仍然够走），
-    起点和终点的关节角都要离限位至少 margin_deg。
-
-    排序目标是抖动，因为负载那一头由 `tool.perp` 决定、和姿态基本无关：
-    杆尖的水平距离一定，重力力矩就定了。**能选的是"这段距离由臂出还是由杆出"**，
-    而这两者对抖动的代价不一样（每毫米 8.25e-4 vs 1.43e-3 mm），
-    对负载的代价也不一样（碳杆比臂身轻得多）。所以这个函数只回答抖动那一半，
-    负载那一半要你自己按杆的实际重量权衡。
-    """
-    if bands is None:
-        bands = {"shoulder": (-1.57, 1.57), "elbow": (0.0, 3.14),
-                 "wrist": (-1.57, 1.57)}
-    need_geom = want_stroke / max(1e-6, frac)
-    mrad = math.radians(margin_deg)
-    out = []
-    tit = tit_range[0]
-    while tit <= tit_range[1] + 1e-9:
-        z = z_range[0]
-        while z <= z_range[1] + 1e-9:
-            # 法兰半径从小往大找：半径越小抖动越小，所以取"刚好够走"的那个
-            best = None
-            # 下限必须和 check_start_pose 的 min_radius 一致，否则推荐出来的
-            # 姿态会被开跑前的校验拒掉。
-            r_f = float(min_radius)
-            while r_f <= 500.0:
-                s_geom, why = max_horizontal_reach(model, r_f, z, math.radians(tit),
-                                                  bands)
-                if s_geom >= need_geom:
-                    ok_all = True
-                    for s in (0.0, want_stroke):
-                        sol = model.ik_plane(r_f + s, z, math.radians(tit))
-                        if sol is None:
-                            ok_all = False
-                            break
-                        for name, q in zip(("shoulder", "elbow", "wrist"), sol):
-                            lo, hi = bands[name]
-                            if not (lo + mrad <= q <= hi - mrad):
-                                ok_all = False
-                                break
-                        if not ok_all:
-                            break
-                    if ok_all:
-                        best = (r_f, s_geom)
-                        break
-                r_f += 5.0
-            if best:
-                r_f, s_geom = best
-                r_mid = r_f + 0.5 * want_stroke
-                jit = predict_tip_jitter(model, math.radians(tit), r_mid, tool)
-                sol0 = model.ik_plane(r_f, z, math.radians(tit))
-                dr, dz = model.tool_offset(math.radians(tit), tool)
-                out.append({
-                    "tit_deg": tit, "z_flange": z, "r_flange": r_f,
-                    "r_flange_mid": r_mid,
-                    "r_tip": r_f + dr, "z_tip": z + dz,
-                    "s_geom": s_geom, "stroke": want_stroke,
-                    "jit": jit["total"], "jit_flange": jit["flange"],
-                    "jit_tilt": jit["tilt"], "lever": jit["lever"],
-                    "dominant": jit["dominant"],
-                    "q0_deg": [round(math.degrees(v), 1) for v in sol0],
-                })
-            z += z_step
-        tit += tit_step
-    out.sort(key=lambda d: d["jit"])
-    return out
-
-
 def max_reach_joint(model, qs0, qe0, qw0, bands, limit=600.0, tol=0.05,
                     elbow_up=None):
     """关节空间的可用行程：腕心沿水平线能往外走多远。
@@ -579,96 +469,6 @@ def max_reach_joint(model, qs0, qe0, qw0, bands, limit=600.0, tol=0.05,
     return lo, why
 
 
-def reach_report_joint(model, qs0, qe0, qw0, bands, frac=0.70, limit=600.0):
-    """关节空间版的行程报告。给 GUI / CLI 打印用。"""
-    s_max, why = max_reach_joint(model, qs0, qe0, qw0, bands, limit)
-    sigma = qs0 + qe0 + qw0
-    rw0, zw0 = model.wrist_center(qs0, qe0)
-    out = {"s_geom": s_max, "limiter": why, "frac": frac,
-           "s_target": s_max * frac, "rw0": rw0, "zw0": zw0,
-           "sigma_deg": math.degrees(sigma),
-           "tit0_deg": math.degrees(model.tit_of(
-               model.s1 * qs0 + model.s2 * qe0 + model.s3 * qw0
-               + model.c1 + model.c2 + model.c3)),
-           "model_rms": model.rms}
-    for tag, s in (("q0", 0.0), ("q_geom", s_max), ("q_target", s_max * frac)):
-        sol = model.joints_for_reach(rw0 + s, zw0, sigma)
-        out[tag + "_deg"] = ([round(math.degrees(v), 2) for v in sol]
-                             if sol else None)
-    return out
-
-
-def reach_report(model, r0, z0, tit0, bands, frac=0.70, limit=600.0):
-    s_max, why = max_horizontal_reach(model, r0, z0, tit0, bands, limit)
-    out = {
-        "s_geom": s_max, "limiter": why, "frac": frac, "s_target": s_max * frac,
-        "r0": r0, "z0": z0, "tit0_deg": math.degrees(tit0),
-        "model_rms": model.rms,
-    }
-    # 顺手把两个端点的关节角报出来，方便肉眼核对"是不是真的伸出去了"
-    for tag, s in (("q0", 0.0), ("q_geom", s_max), ("q_target", s_max * frac)):
-        sol = model.ik_plane(r0 + s, z0, tit0)
-        out[tag + "_deg"] = ([round(math.degrees(v), 2) for v in sol]
-                             if sol else None)
-    return out
-
-
-def check_start_pose(model, home, tit_note_deg=15.0, min_radius=80.0,
-                     dir_tol_deg=5.0):
-    """开跑前校验起始姿态。返回 (拒绝理由列表, 提示列表)。
-
-    **"水平前伸"要求的不是 `tit=0`，而是"高度 z 恒定 + 姿态恒定"。**
-    姿态恒定就是 `q_shoulder + q_elbow + q_wrist` 全程不变（因为
-    `tit = q_s + q_e + q_w − 90°`），控制器靠全程下发同一个 `t = tit0` 做到这一点，
-    对**任何** `tit0` 都成立。所以末端朝下（比如装了 90° 转接座，`tit0` 是个大负数）
-    是完全正常的工况，**不拦**。wrist 是负数同样正常。
-
-    真正必须拦的只有两条几何问题：
-
-    1. **末端不能在底座轴心附近。** 前伸方向取的是 `atan2(y,x)`，末端离轴心
-       只有十几毫米时这个角极其敏感，同一个位姿原样下发都会让固件逆解跳到
-       另一个解上（实测跳 23mm）。
-    2. **`atan2(y,x)` 必须和 base 关节角一致。** 手臂折回来的时候，沿底座方向
-       的半径是**负数** —— 末端跑到底座朝向的反侧去了。这时 `HomePose.radius`
-       用的 `hypot(x,y)` 是正的，看不出问题，但 `atan2(y,x)` 和 base 关节角会
-       差 180°。照这个方向"前伸"，固件逆解会把底座转 180° 而不是往前伸。
-       **这一条最危险**，实测过一次：base -90°、末端 (0, +17, -24)、
-       atan2 = +90°，"前伸 185mm"实际是一个 180° 大回转。
-
-    `tit` 离 0 比较远时只给一条**提示**（不拦）：装了转接座就是这样，
-    但如果你以为末端是水平的，那就是 wrist 摆错了，提示里会把该改的值算出来。
-    """
-    d = math.degrees
-    probs = []
-    notes = []
-    r_xy = math.hypot(home.x, home.y)
-    if r_xy < min_radius:
-        probs.append(
-            f"末端离底座轴心只有 {r_xy:.1f}mm（要求 ≥{min_radius:.0f}mm）。"
-            f"这么近的时候前伸方向 atan2(y,x) 极不稳定，先把手臂伸出来一些")
-    qb = float(home.joints.get("base", 0.0))
-    th = math.atan2(home.y, home.x)
-    gap = abs((d(th) - d(qb) + 180.0) % 360.0 - 180.0)
-    if gap > dir_tol_deg:
-        r_signed = model.fk_plane(home.joints["shoulder"], home.joints["elbow"],
-                                  home.joints["wrist"])[0]
-        probs.append(
-            f"前伸方向 atan2(y,x)={d(th):+.1f}° 和 base 关节角 {d(qb):+.1f}° "
-            f"差了 {gap:.0f}°（沿底座方向的半径是 {r_signed:+.1f}mm）。"
-            f"手臂折到了底座朝向的反侧，照这个方向前伸会让底座转 {gap:.0f}° "
-            f"而不是往前伸 —— 危险，拒绝执行")
-    tit = float(home.tit)
-    if abs(d(tit)) > tit_note_deg:
-        qw_level = d(math.pi / 2 - home.joints["shoulder"] - home.joints["elbow"])
-        notes.append(
-            f"末端倾角 tit={d(tit):+.1f}°，全程会锁在这个值上 —— 这正是「姿态恒定」，"
-            f"装了转接座就该是这样，不用管。"
-            f"但如果你以为末端是水平的，那是 wrist 摆错了 —— "
-            f"tit = shoulder + elbow + wrist − 90°，wrist 要 {qw_level:+.1f}° "
-            f"才让 tit=0")
-    return probs, notes
-
-
 def check_start_pose_joint(model, home, bands, min_stroke=20.0):
     """关节模式的起始姿态校验。**不查任何笛卡尔量。**
 
@@ -699,6 +499,25 @@ def check_start_pose_joint(model, home, bands, min_stroke=20.0):
     notes.append(f"姿态 Σ = q_s+q_e+q_w = {math.degrees(sigma):.2f}°"
                  f"（tit = Σ−90° = {math.degrees(sigma) - 90:.2f}°），全程锁住不变")
     return probs, notes
+
+
+def reach_report_joint(model, qs0, qe0, qw0, bands, frac=0.70, limit=600.0):
+    """关节空间版的行程报告。给 GUI / CLI 打印用。"""
+    s_max, why = max_reach_joint(model, qs0, qe0, qw0, bands, limit)
+    sigma = qs0 + qe0 + qw0
+    rw0, zw0 = model.wrist_center(qs0, qe0)
+    out = {"s_geom": s_max, "limiter": why, "frac": frac,
+           "s_target": s_max * frac, "rw0": rw0, "zw0": zw0,
+           "sigma_deg": math.degrees(sigma),
+           "tit0_deg": math.degrees(model.tit_of(
+               model.s1 * qs0 + model.s2 * qe0 + model.s3 * qw0
+               + model.c1 + model.c2 + model.c3)),
+           "model_rms": model.rms}
+    for tag, s in (("q0", 0.0), ("q_geom", s_max), ("q_target", s_max * frac)):
+        sol = model.joints_for_reach(rw0 + s, zw0, sigma)
+        out[tag + "_deg"] = ([round(math.degrees(v), 2) for v in sol]
+                             if sol else None)
+    return out
 
 
 def bands_from_limits(joint_limits, frac):

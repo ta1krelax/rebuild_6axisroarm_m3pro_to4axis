@@ -1,24 +1,41 @@
 # -*- coding: utf-8 -*-
 """
-水平前伸控制器。
+水平前伸控制器（关节空间直驱）。
+
+**只有关节空间一种模式。** 笛卡尔那一套已经删掉了 —— 固件报的 x/y/z 指的是
+出厂构型那个已经拆掉的夹爪尖（在物理法兰再往外 112mm），手臂折回来的时候
+它会落到底座轴心附近甚至反侧，害得那些基于末端 xyz 的判据把**物理上完全
+能跑**的姿态否掉。详见 docs/FINDINGS.md。
+
+运动是怎么定义的：
+
+    约束   qb ≡ qb0                    底座关节角直接下发，全程不变
+           qs + qe + qw ≡ Σ0           姿态恒定（"朝向不变"就是这一条）
+    自由度 腕心沿水平线前伸 s
+           (rw0+s, zw0) --两连杆逆解--> (qs, qe)，  qw = Σ0 − qs − qe
+    输出   T:102 关节角（spd=0 acc=0，不让固件再插值）
+
+为什么参考点取腕心：姿态恒定时末端那一整套刚体只是**平移**，法兰、工具尖、
+固件那个幻影点走的位移完全一样，所以挑哪个点规划都等价。腕心只依赖 L1/L2
+和肩肘两个角，不碰 L3、不碰工具、更不碰固件的 xyz —— 最干净。
 
 流程：
-  1. 用户先手动把机械臂调水平（底座/肩/肘/腕），点"记录初始位置"。
-  2. 点"开始前伸"：末端沿 X 轴（或底座朝向的径向）匀速前伸，
-     y、z 和末端俯仰角全程锁定在记录值上，所以末端只在一条直线上走、始终保持水平。
-  3. 一旦触发任一停止判据就平滑刹停（不是急停），在最远点停留指定时间，然后原路返回。
+  1. 手动把机械臂摆到想要的起始姿态（四个关节随便摆），点"记录初始位置"。
+  2. 点"开始前伸"：腕心沿水平线匀速前伸，姿态和底座角全程锁死。
+  3. 触发任一停止判据就平滑刹停，在最远点停留，然后原路返回。
 
-停止判据（任一满足即刹停）：
-  · 底座/肩/肘/腕任一关节到达其行程的 95%（比例可调）
-  · 末端跟不上指令超过阈值 —— 说明逆解够不着了
-  · 任一关节负载超过阈值
-  · 走满设定的最大行程
-  · 末端偏离记录的水平面（y 或 z 偏差超限）
+停止判据（全部在关节空间）：
+  · 肩/肘/腕任一关节到达其行程的 95%（比例可调）
+  · 预测性刹车：按关节角速度预判会不会冲出可用区间
+  · 堵转（指令还在推、实测速度掉下来）—— 逆解够不着了
+  · 任一关节负载超过阈值 -> 碰撞，就地停 + 沿原路退回
+  · base 关节被带跑 / 姿态 Σ 守不住
+  · 腕心高度塌陷超过硬限
+  · 走满设定的行程
 
 抖动抑制：
-  · 反馈先过 EMA 低通再参与判据和闭环，避免编码器噪声直接进控制回路
-  · 锁定轴（y/z/俯仰）闭环修正带死区，死区内不动，防止在目标附近来回微调
-  · 修正量限幅，任何情况下单周期修正不超过 corr_limit
+  · 反馈先过 EMA 低通再参与判据和闭环
+  · 闭环修正带死区和限幅，见 ReachConfig 里各字段的注释
   · 轨迹由 trajectory.py 生成，速度/加速度/jerk 全程受限
 """
 
@@ -55,18 +72,6 @@ PHASE_ABORT = "已急停"
 
 @dataclass
 class ReachConfig:
-    # 运动方向
-    #   "radial" = 沿底座朝向前伸，base 角全程不变（默认）
-    #   "x"      = 锁定 y/z 只改 x；只有 base 角为 0 时才等价于上面那种，
-    #              base 角不为 0 时 atan2(y,x) 会随 x 变化，base 会跟着转
-    #   "joint"  = 关节空间直驱（**推荐**）。base 角直接下发不动，
-    #              qs+qe+qw 恒定，腕心沿水平线前伸，PC 端自己算逆解发 T:102。
-    #              没有任何笛卡尔判据 —— 固件报的 xyz 指的是出厂构型那个已经
-    #              拆掉的夹爪尖（往外 112mm），手臂折回来时它会落到底座轴心
-    #              附近甚至反侧，害得"半径太小""方向差 180°"这类判据把物理上
-    #              完全能跑的姿态否掉（实测：幻影点离轴心 0.7mm、方向差 180°，
-    #              而那个姿态实际有 287mm 可用行程）。
-    axis_mode: str = "radial"
     # 轨迹
     profile: str = "scurve"
     # 10Hz 而不是 25Hz：舵机本身的时间常数约 0.3s，相当于 0.5Hz 的低通，
@@ -97,7 +102,6 @@ class ReachConfig:
     stall_frac: float = 0.30        # 实测速度低于指令速度的这个比例即视为堵住
     track_err_limit: float = 40.0   # mm，位置差的兜底阈值（仅在关掉抗饱和时用）
     track_err_ticks: int = 8        # 连续多少拍才判定
-    plane_tol: float = 25.0         # mm，偏离记录平面的容忍度
     # ---- 碰撞检测 ----
     # 判据就是"任一关节负载超过阈值"。阈值怎么定：这台机器正常运动时
     # （data/run_v4_3cycles.csv，50mm/s，各阶段各关节 |load| 的实测）
@@ -127,10 +131,9 @@ class ReachConfig:
     # 反馈与闭环
     fb_divisor: int = 3             # 每几拍请求一次反馈（固件反馈约 4Hz 封顶）
     ema_alpha: float = 0.35
-    lock_axes: bool = True          # 闭环锁定 y/z（径向模式下是 z + 侧向）
-    lock_base: bool = True          # 闭环锁定 base 角（仅径向模式）
-    lock_pitch: bool = False        # 闭环锁定末端俯仰
-    base_tol_deg: float = 3.0       # base 角偏离记录值超过这个就判定异常并刹停
+    lock_axes: bool = True          # 闭环锁定腕心高度
+    lock_pitch: bool = True         # 闭环锁定姿态 Σ
+    base_tol_deg: float = 3.0       # base 关节偏离设定值超过这个就判定异常并刹停
     # 关节模式专用：三轴之和（= 姿态）允许偏离多少。这是"朝向不变"这条要求的
     # 兜底判据，取代了笛卡尔模式下的"偏离平面 / 侧向偏离"。
     sigma_tol_deg: float = 5.0
@@ -249,13 +252,8 @@ class ReachConfig:
     # 改成限速往回拉：每秒最多拉 resync_rate_scale × max_vel。
     # 真堵转时超前量以 max_vel 的速度增长，所以 3 倍足够追上。0 = 旧的 snap 行为。
     resync_rate_scale: float = 3.0
-    # 末端俯仰取哪个反馈字段（见 README"俯仰字段"一节）
-    #   "tit" = 末端绝对倾角（默认，T:1041 的 t 参数是末端 Pitch）
-    #   "t"   = 反馈里的 t（如果实测发现是它才对，就切到这个）
-    pitch_source: str = "tit"
     preflight: bool = True          # 开跑前先做一次"原地不动"的空指令自检
-    preflight_tol: float = 8.0      # mm，空指令后允许的位移
-    preflight_tilt_tol: float = 5.0  # 度，空指令后允许的姿态变化
+    preflight_tilt_tol: float = 5.0  # 度，空指令后允许的关节角变化
     # 时序
     dwell_s: float = 2.0
     return_home: bool = True
@@ -263,38 +261,41 @@ class ReachConfig:
 
 # 三档预设。都建立在"沿底座朝向、base 角不变"之上，逐档叠加补偿手段。
 # 数值来自 RoArm-M3 Pro 实测（底座 -87.5°，起始半径约 200mm）。
+# v1~v3 的实测数字是**笛卡尔模式时代**测的。那套控制通路已经删掉了，
+# 现在这三档也会以关节空间运行，所以它们的数字不再对应 —— 留着是为了能复现
+# "只开某一层补偿"的消融对照，不是为了复现当年的绝对值。
 PRESETS = {
     "v1": {
         "_desc": "闭环补偿：锁定轴用 PI（带抗饱和积分）而不是纯 P。"
                  "纯 P 对重力这种恒定偏置只能补掉 kp/(1+kp)，kp=0.25 时仅 20%",
-        "lock_axes": True, "lock_base": True, "lock_pitch": True,
+        "lock_axes": True, "lock_pitch": True,
         "kp": 0.25, "ki": 1.6, "corr_limit": 45.0, "deadband_mm": 0.4,
         "lag_ff_auto": False, "lag_ff": 0.0,
         "droop_ff": False, "droop_learn": True,
         "probe_first": False, "use_z_guard": True, "z_hard": 15.0, "z_tol": 2.0,
-        "settle_s": 3.0, "plane_tol": 60.0, "cycles": 1,
+        "settle_s": 3.0, "cycles": 1,
     },
     "v2": {
         "_desc": "在 V1 上加速度前馈：在线辨识伺服滞后 τ（实测约 310ms），"
                  "把 v·τ 补进指令，跟踪误差从十几毫米降到一两毫米",
-        "lock_axes": True, "lock_base": True, "lock_pitch": True,
+        "lock_axes": True, "lock_pitch": True,
         "kp": 0.25, "ki": 1.6, "corr_limit": 45.0, "deadband_mm": 0.4,
         "lag_ff_auto": True, "lag_ff": 0.30,
         "droop_ff": False, "droop_learn": True,
         "probe_first": False, "use_z_guard": True, "z_hard": 15.0, "z_tol": 2.0,
-        "settle_s": 3.0, "plane_tol": 60.0, "cycles": 1,
+        "settle_s": 3.0, "cycles": 1,
     },
     "v3": {
         "_desc": "在 V2 上加下垂前馈：在线学习每个行程处真正需要的 z 补偿并前馈掉，"
                  "消掉起步那 25mm 的静摩擦释放下沉；两阶段探出直线度还在公差内的可用行程；"
                  "支持连续往复，曲线每轮继续修正",
-        "lock_axes": True, "lock_base": True, "lock_pitch": True,
+        "lock_axes": True, "lock_pitch": True,
         "kp": 0.25, "ki": 1.6, "corr_limit": 45.0, "deadband_mm": 0.4,
         "lag_ff_auto": True, "lag_ff": 0.30,
         "droop_ff": True, "droop_learn": True, "droop_lr": 0.35,
         "probe_first": True, "probe_vel": 60.0, "probe_margin": 0.98,
         "use_z_guard": True, "z_hard": 15.0, "z_tol": 2.0,
-        "settle_s": 3.0, "plane_tol": 60.0, "cycles": 1,
+        "settle_s": 3.0, "cycles": 1,
     },
     "v4": {
         "_desc": "以\"中段不抖\"为目标调出来的一档。终点由 kinematics 按起始姿态算"
@@ -306,10 +307,9 @@ PRESETS = {
         # 姿态就是 qs+qe+qw 恒定；而且那些拿固件幻影夹爪尖坐标算的判据
         # （半径太小 / atan2 方向差 180°）全部作废 —— 它们会把物理上完全能跑
         # 的"手臂折回来"姿态否掉。
-        "axis_mode": "joint",
         "profile": "ruckig", "max_acc": 100.0, "max_jerk": 400.0,
         "rate_hz": 25.0, "fb_divisor": 2,
-        "lock_axes": True, "lock_base": True, "lock_pitch": True,
+        "lock_axes": True, "lock_pitch": True,
         # 闭环放软：死区 1.2mm 而不是 0.4。死区小的时候 corr_z 会在半个编码器
         # 步长上来回微调，舵机跟着在两个整数位置之间跳，实测反而更抖。
         "kp": 0.25, "ki": 1.6, "corr_limit": 45.0, "deadband_mm": 1.2,
@@ -344,7 +344,7 @@ PRESETS = {
         "probe_first": False,       # 终点由几何算出来，不用探
         "use_z_guard": True, "z_hard": 15.0, "z_tol": 2.0,
         "leadin_mm": 25.0, "leadin_vel": 15.0, "leadin_settle_s": 3.0,
-        "settle_s": 3.0, "plane_tol": 60.0, "dwell_s": 0.5, "cycles": 1,
+        "settle_s": 3.0, "dwell_s": 0.5, "cycles": 1,
     },
 }
 
@@ -383,11 +383,11 @@ class HomePose:
 
     @classmethod
     def from_feedback(cls, fb, pitch_source="tit"):
+        """`pitch_source` 已废弃（关节模式不看这个字段），留着只为兼容旧调用。"""
         tit = float(fb.get("tit", 0.0))
         t_field = float(fb.get("t", 0.0))
-        pitch = tit if pitch_source == "tit" else t_field
         return cls(x=float(fb["x"]), y=float(fb["y"]), z=float(fb["z"]),
-                   t=pitch, r=float(fb.get("r", 0.0)), g=float(fb.get("g", 3.14)),
+                   t=tit, r=float(fb.get("r", 0.0)), g=float(fb.get("g", 3.14)),
                    tit=tit, t_field=t_field,
                    joints={k: float(fb.get(v, 0.0)) for k, v in FB_KEY.items()})
 
@@ -416,12 +416,11 @@ class HorizontalReach:
         self.home = home
         self.cfg = cfg
         self.joint_limits = joint_limits          # {"base": (lo, hi), ...} 弧度
-        # 关节空间模式要用连杆模型自己算逆解。没给就退回笛卡尔模式。
+        # 关节空间直驱是唯一的模式，必须有连杆模型才能自己算逆解。
         self.model = model
-        self.joint_mode = (cfg.axis_mode == "joint")
-        if self.joint_mode and model is None:
-            raise ValueError("axis_mode='joint' 需要传入 kinematics.LinkModel")
-        if self.joint_mode:
+        if model is None:
+            raise ValueError("HorizontalReach 需要 kinematics.LinkModel（关节空间直驱）")
+        if True:
             j = home.joints
             self.q_base0 = j["base"]
             # 姿态 = 三轴之和。全程锁住它就是"朝向不变"。
@@ -431,8 +430,6 @@ class HorizontalReach:
             # 所以拿哪个点规划都一样，腕心最干净。
             self.rw0, self.zw0 = model.wrist_center(j["shoulder"], j["elbow"])
             self.z_ref, self.pitch_ref = self.zw0, self.sigma0
-        else:
-            self.z_ref, self.pitch_ref = home.z, home.t
         self.on_event = on_event or (lambda msg, level="info": None)
         self.on_sample = on_sample or (lambda s: None)
         self.on_phase = on_phase or (lambda p: None)
@@ -520,7 +517,7 @@ class HorizontalReach:
                 for axis in range(1, 7):
                     self.arm.send({"T": 123, "m": m, "axis": axis, "cmd": 0, "spd": 0})
             fb = self.arm.latest(1051)
-            if fb and self.joint_mode:
+            if fb:
                 # 关节模式：用实测关节角原地钉住。走 T:102 而不是 T:1041 ——
                 # 后者要过固件逆解，急停这种时刻不该再引入一次逆解的不确定性。
                 self.arm.send({
@@ -542,31 +539,6 @@ class HorizontalReach:
             self.on_event(f"急停指令发送失败: {exc}", "error")
 
     def _send_pose(self, s_out, corr, with_feedback=False):
-        h, cfg = self.home, self.cfg
-        if self.joint_mode:
-            return self._send_joints(s_out, corr, with_feedback)
-        if cfg.axis_mode == "radial":
-            # 沿记录时的底座朝向前伸：θ 恒等于 θ0，所以逆解算出的 base 角不变。
-            # 只有这样 base 才不会转 —— 锁 y 是不行的，x 一变 atan2(y,x) 就变了。
-            th = h.theta + corr.get("th", 0.0)
-            rr = h.radius + s_out
-            x = rr * math.cos(th)
-            y = rr * math.sin(th)
-        else:
-            x = h.x + s_out
-            y = h.y + corr.get("y", 0.0)
-        z = h.z + corr.get("z", 0.0)
-        t = h.t + corr.get("t", 0.0)
-        move = {"T": 1041, "x": round(x, 2), "y": round(y, 2), "z": round(z, 2),
-                "t": round(t, 4), "r": round(h.r, 4), "g": round(h.g, 4)}
-        # 运动指令和反馈请求合成一次 write，少一半系统调用和 USB 事务
-        if with_feedback:
-            self.arm.send_many([move, {"T": 105}])
-        else:
-            self.arm.send(move)
-        return x, y, z, t
-
-    def _send_joints(self, s_out, corr, with_feedback=False):
         """关节空间直驱：自己算逆解，发 T:102。
 
         约束就两条 —— base 恒定、`qs+qe+qw` 恒定；剩下一个自由度用来把腕心
@@ -636,55 +608,6 @@ class HorizontalReach:
                       f"{moved[worst]:.3f}°（{worst}）", "ok")
         return True, ""
 
-    def _preflight(self):
-        """把"当前位姿"原样下发一次，机械臂不应该动。
-
-        这是个零位移的空指令：如果末端反而动了，说明我们发过去的某个字段
-        和机械臂理解的不是同一个量（最常见的就是俯仰到底该用 tit 还是 t）。
-        与其在 200mm 的前伸过程中才发现，不如开跑前用一条无害的指令试出来。
-        """
-        fb0 = self.arm.latest(1051)
-        if fb0 is None:
-            return False, "拿不到反馈，无法自检"
-        d = 180.0 / math.pi
-        p0 = (float(fb0["x"]), float(fb0["y"]), float(fb0["z"]))
-        tilt0 = float(fb0.get("tit", 0.0))
-        wrist0 = float(fb0.get("t", 0.0))
-        gap = abs(self.home.tit - self.home.t_field) * d
-        if gap > 10:
-            self.on_event(f"注意：反馈里 tit 与 t 相差 {gap:.1f}°，"
-                          f"当前按 俯仰来源='{self.cfg.pitch_source}' 下发", "warn")
-
-        self._send_pose(0.0, {})
-        for _ in range(8):
-            if self._abort.is_set():
-                return False, "已取消"
-            self.arm.send({"T": 105})
-            time.sleep(0.06)
-
-        fb1 = self.arm.latest(1051)
-        p1 = (float(fb1["x"]), float(fb1["y"]), float(fb1["z"]))
-        drift = math.dist(p0, p1)
-        # 俯仰字段选错时，末端位置未必会动（逆解照样把末端放到 x,y,z），
-        # 动的是姿态。所以位置和姿态都要看。
-        tilt_drift = abs(float(fb1.get("tit", 0.0)) - tilt0) * d
-        wrist_drift = abs(float(fb1.get("t", 0.0)) - wrist0) * d
-        other = "t" if self.cfg.pitch_source == "tit" else "tit"
-
-        if drift > self.cfg.preflight_tol:
-            return False, (f"自检未通过：下发当前位姿后末端移动了 {drift:.1f}mm"
-                           f"（阈值 {self.cfg.preflight_tol:.0f}mm）。"
-                           f"可能是机械臂还没停稳，也可能是俯仰字段选错了"
-                           f"（试试把'俯仰来源'切到 {other}）。")
-        if max(tilt_drift, wrist_drift) > self.cfg.preflight_tilt_tol:
-            return False, (f"自检未通过：下发当前位姿后末端姿态变了"
-                           f"（倾角 {tilt_drift:.1f}°、腕关节 {wrist_drift:.1f}°，"
-                           f"阈值 {self.cfg.preflight_tilt_tol:.0f}°）。"
-                           f"说明俯仰字段选错了，把'俯仰来源'切到 {other} 再试。")
-        self.on_event(f"自检通过：位置漂移 {drift:.2f}mm，姿态漂移 "
-                      f"{max(tilt_drift, wrist_drift):.2f}°", "ok")
-        return True, ""
-
     def _rebuild(self, prof, dt, vel):
         """按新的控制周期重建轨迹生成器，保留当前位置/速度/加速度。
 
@@ -725,23 +648,7 @@ class HorizontalReach:
         return rw - self.rw0, zw, qs + qe + qw
 
     def _measure_s(self, fb):
-        if self.joint_mode:
-            return self._joint_state(fb)[0]
-        if self.cfg.axis_mode == "radial":
-            # 沿前伸方向的投影，而不是简单的 hypot —— 侧向偏差不该被算进行程
-            x, y = float(fb["x"]), float(fb["y"])
-            proj = x * math.cos(self.home.theta) + y * math.sin(self.home.theta)
-            return proj - self.home.radius
-        return float(fb["x"]) - self.home.x
-
-    def _theta(self, fb):
-        """末端在水平面内的方位角（= 底座朝向）。"""
-        return math.atan2(float(fb["y"]), float(fb["x"]))
-
-    def _lateral(self, fb):
-        """末端到"底座朝向那条射线"的垂直距离，带符号。"""
-        x, y = float(fb["x"]), float(fb["y"])
-        return -x * math.sin(self.home.theta) + y * math.cos(self.home.theta)
+        return self._joint_state(fb)[0]
 
     @property
     def droop_table(self):
@@ -945,8 +852,8 @@ class HorizontalReach:
         # 碰撞有自己的通路：就地停 -> 沿原路退回，见主循环里的碰撞检测。
         # （这里原来还多返回了一个未定义的 err_ticks，真触发就是 NameError。）
 
-        if self.joint_mode:
-            # 关节模式：**没有任何笛卡尔判据**。
+        if True:
+            # **没有任何笛卡尔判据**。
             # 侧向不用查 —— base 是直接下发的关节角，不经过逆解，没有歧义；
             # "偏离平面"也不用查 —— 高度由 z 硬保护那一路管，而且是从关节角
             # 算的腕心高度，不是固件的 xyz。
@@ -961,23 +868,6 @@ class HorizontalReach:
             if dsig > cfg.sigma_tol_deg:
                 return (f"姿态跑偏：三轴之和偏离设定值 {dsig:.2f}°"
                         f"（超过 {cfg.sigma_tol_deg:.1f}°），朝向已经守不住了")
-        else:
-            dz = abs(float(fb["z"]) - self.home.z)
-            if dz > cfg.plane_tol:
-                return f"偏离记录平面 {dz:.1f}mm（z 方向）"
-            if cfg.axis_mode == "x":
-                dy = abs(float(fb["y"]) - self.home.y)
-                if dy > cfg.plane_tol:
-                    return f"偏离记录直线 {dy:.1f}mm（y 方向）"
-            else:
-                # 径向模式：查末端到"底座朝向那条射线"的垂直距离，以及 base 角
-                lat = abs(self._lateral(fb))
-                if lat > cfg.plane_tol:
-                    return f"偏离前伸方向 {lat:.1f}mm（侧向）"
-                dth = abs(self._theta(fb) - self.home.theta) * d
-                if dth > cfg.base_tol_deg:
-                    return (f"base 角偏离记录值 {dth:.2f}°"
-                            f"（超过 {cfg.base_tol_deg:.1f}°）")
 
         if s_cmd >= cfg.max_travel - 0.5 or s_meas >= cfg.max_travel:
             return f"走满设定的最大行程 {cfg.max_travel:.0f}mm"
@@ -1003,18 +893,13 @@ class HorizontalReach:
         prof.reset(0.0)
 
         f_s = EMA(cfg.ema_alpha)
-        f_y = EMA(cfg.ema_alpha)
         f_z = EMA(cfg.ema_alpha)
-        f_th = EMA(cfg.ema_alpha)
-        f_lat = EMA(cfg.ema_alpha)
         f_tit = EMA(cfg.ema_alpha)
 
         # 只在新反馈帧上更新时，两次更新之间隔了 fb_divisor 拍，ki 的"每秒"
         # 含义要按真实间隔算，否则积分速度会差这个倍数。
         dt_pi = dt * cfg.fb_divisor if cfg.pi_on_fresh else dt
         pi_z = PI(cfg.kp, cfg.ki, dt_pi, cfg.corr_limit, cfg.deadband_mm)
-        pi_y = PI(cfg.kp, cfg.ki, dt_pi, cfg.corr_limit, cfg.deadband_mm)
-        pi_lat = PI(cfg.kp, cfg.ki, dt_pi, cfg.corr_limit, cfg.deadband_mm)
         pi_s = PI(cfg.kp, cfg.ki, dt, cfg.corr_limit, cfg.deadband_mm)
         # 俯仰的误差和输出都是弧度。死区/限幅/增益都可单独设（0 = 跟 z 那路相同）。
         pi_pitch = PI(cfg.pitch_kp or cfg.kp, cfg.pitch_ki or cfg.ki, dt_pi,
@@ -1022,8 +907,7 @@ class HorizontalReach:
                       math.radians(cfg.pitch_deadband_deg))
 
         if cfg.preflight:
-            ok, msg = (self._preflight_joint() if self.joint_mode
-                       else self._preflight())
+            ok, msg = self._preflight_joint()
             if not ok:
                 self.on_event(msg, "error")
                 self.stop_reason = msg
@@ -1034,7 +918,7 @@ class HorizontalReach:
             self.on_event(f"【第1趟·探测】低速 {cfg.probe_vel:.0f}mm/s 找可用极限，"
                           f"同时记录下垂曲线", "info")
         else:
-            self.on_event(f"开始前伸（{'关节空间直驱' if self.joint_mode else '笛卡尔'}）："
+            self.on_event(f"开始前伸（关节空间直驱）："
                           f"算法={cfg.profile}  {cfg.max_vel:.0f}mm/s  "
                           f"{cfg.rate_hz:.0f}Hz  终点 {main_travel:.1f}mm"
                           f"（安全上限 {cfg.max_travel:.0f}mm）", "info")
@@ -1097,26 +981,13 @@ class HorizontalReach:
                 next_tick = time.perf_counter()
                 continue
 
-            if self.joint_mode:
-                # 全部从关节角算：行程 = 腕心半径的变化，高度 = 腕心高度，
+            # 全部从关节角算：行程 = 腕心半径的变化，高度 = 腕心高度，
                 # 姿态 = 三轴之和。固件报的 x/y/z 一个都不用。
-                s_meas_raw, zw_raw, sigma_raw = self._joint_state(fb)
-                s_meas = f_s.update(s_meas_raw)
-                z_meas = f_z.update(zw_raw)
-                pitch_meas = f_tit.update(sigma_raw)
-                y_meas = lat_meas = 0.0
-                th_meas = self.q_base0
-                z_ref, pitch_ref = self.z_ref, self.pitch_ref
-            else:
-                s_meas_raw = self._measure_s(fb)
-                s_meas = f_s.update(s_meas_raw)
-                y_meas = f_y.update(float(fb["y"]))
-                z_meas = f_z.update(float(fb["z"]))
-                th_meas = f_th.update(self._theta(fb))
-                lat_meas = f_lat.update(self._lateral(fb))
-                pitch_meas = f_tit.update(
-                    float(fb.get(cfg.pitch_source, fb.get("t", 0.0))))
-                z_ref, pitch_ref = self.z_ref, self.pitch_ref
+            s_meas_raw, zw_raw, sigma_raw = self._joint_state(fb)
+            s_meas = f_s.update(s_meas_raw)
+            z_meas = f_z.update(zw_raw)
+            pitch_meas = f_tit.update(sigma_raw)
+            z_ref, pitch_ref = self.z_ref, self.pitch_ref
 
             # ---- 关节角速度估计 ----
             now = time.perf_counter()
@@ -1483,8 +1354,6 @@ class HorizontalReach:
                     k: v for k, v in hold.items() if k in ("z", "y", "th", "t")}
                 if not cfg.lock_pitch:
                     corr.pop("t", None)
-                if not (cfg.axis_mode == "radial" and cfg.lock_base):
-                    corr.pop("th", None)
                 if not cfg.lock_axes:
                     corr.pop("z", None)
                 frozen = True
@@ -1535,22 +1404,9 @@ class HorizontalReach:
                         pi_out = _slew("z_pi", pi_z.update(z_ref - z_meas))
                         hold["z"] = corr["z"] = clamp(z_ff + pi_out,
                                                       -cfg.corr_limit, cfg.corr_limit)
-                        if cfg.axis_mode == "x":
-                            hold["y"] = corr["y"] = _slew(
-                                "y_pi", pi_y.update(self.home.y - y_meas))
                     else:
                         corr["z"] = hold.get("z", 0.0)
-                        if cfg.axis_mode == "x":
-                            corr["y"] = hold.get("y", 0.0)
-                if (not self.joint_mode) and cfg.axis_mode == "radial" and cfg.lock_base:
-                    # 在"侧向 mm"上做闭环再换算成角度：lat ≈ r·Δθ，
-                    # 这样死区和限幅的单位始终是末端的实际偏移量，与半径无关。
-                    if live:
-                        r_now = max(50.0, self.home.radius + max(0.0, s_meas))
-                        self._slew_scale["th"] = 1.0 / r_now
-                        corr["th"] = _slew("th", pi_lat.update(-lat_meas) / r_now)
-                    else:
-                        corr["th"] = hold.get("th", 0.0)
+                # base 不需要闭环：它是直接下发的关节角，没有逆解歧义。
                 if cfg.lock_pitch:
                     if live:
                         self._slew_scale["t"] = 1.0 / max(
@@ -1605,7 +1461,7 @@ class HorizontalReach:
                 s_out = min(s_out, self.collision["s_hold"])
 
             try:
-                x_cmd, y_cmd, z_cmd, t_cmd = self._send_pose(s_out, corr, fb_due)
+                rw_cmd, _, zw_cmd, sig_cmd = self._send_pose(s_out, corr, fb_due)
             except Exception as exc:
                 self.on_event(f"串口发送失败: {exc}", "error")
                 break
@@ -1618,18 +1474,20 @@ class HorizontalReach:
                 "t": time.time() - t_start, "phase": self.phase,
                 "s_cmd": s_cmd, "s_meas": s_meas, "s_raw": s_meas_raw,
                 "v_cmd": v_cmd, "a_cmd": a_cmd,
-                "x_cmd": x_cmd, "x_meas": float(fb["x"]),
-                "y_cmd": y_cmd, "y_meas": float(fb["y"]),
-                "z_cmd": z_cmd, "z_meas": float(fb["z"]),
-                "t_cmd": t_cmd, "tit_meas": float(fb.get("tit", 0.0)),
+                # 指令侧全是关节空间的量；固件报的 x/y/z 只作记录，不参与控制
+                "rw_cmd": rw_cmd, "zw_cmd": zw_cmd, "sigma_cmd": sig_cmd,
+                "x_meas": float(fb["x"]), "y_meas": float(fb["y"]),
+                "z_meas": float(fb["z"]), "tit_meas": float(fb.get("tit", 0.0)),
+                # 指标模块认的名字：z_cmd/t_cmd 就是我们真正在控的那两个量
+                "z_cmd": zw_cmd, "t_cmd": sig_cmd,
                 "pitch_meas": pitch_meas,
-                "corr_y": corr.get("y", 0.0), "corr_z": corr.get("z", 0.0),
-                "corr_th": corr.get("th", 0.0),
+                "corr_z": corr.get("z", 0.0),
                 # corr_t 以前没记，分析姿态保持时只能从 t_cmd 反推 home.t，很别扭
                 "corr_t": corr.get("t", 0.0),
                 "tit_err_deg": (float(fb.get("tit", 0.0)) - self.home.t) * 180 / math.pi,
-                "theta_meas": self._theta(fb), "lat_meas": lat_meas,
-                "base_dev_deg": (self._theta(fb) - self.home.theta) * 180 / math.pi,
+                # base 是直接下发的关节角，偏差就是"实测关节角 - 设定值"
+                "base_dev_deg": (float(fb.get(FB_KEY["base"], 0.0))
+                                 - self.q_base0) * 180 / math.pi,
                 "err": s_cmd - s_meas, "v_meas": v_meas, "sat_ticks": sat_ticks,
                 "v_cmd_f": v_cmd_f, "lead": lead, "cruising": int(cruising),
                 "stalled": int(stalled), "fb_fresh": int(fresh),
@@ -1640,7 +1498,6 @@ class HorizontalReach:
                 # 笛卡尔模式下 z_meas 已经是固件的 z，这两个字段留着方便统一分析。
                 "zw_meas": z_meas, "sigma_meas": pitch_meas,
                 "sigma_err_deg": (pitch_meas - pitch_ref) * 180 / math.pi,
-                "joint_mode": int(self.joint_mode),
                 "frozen": int(frozen), "corr_live": int(live),
                 "load_peak": load_now, "load_ticks": load_ticks,
                 # 抗饱和触发计数。正常运行应该几乎不涨；一直涨说明阈值定低了，
@@ -1702,18 +1559,15 @@ class HorizontalReach:
             return {"pp": max(vals) - min(vals), "std": math.sqrt(var), "mean": mean}
 
         return {
-            "y": stat([s["y_meas"] - self.home.y for s in rows]),
             # 高度信号要选对：关节模式下采样里的 z_meas 仍是固件报的 z（留着
             # 给工具投影用），而我们控制的是**腕心高度** zw_meas，参考是 zw0。
             # 混用的话两者差一个 L3 量级的常数（实测 -172mm），统计全废。
-            "z": stat([s["zw_meas" if self.joint_mode else "z_meas"] - self.z_ref
-                       for s in rows]),
+            "z": stat([s["zw_meas"] - self.z_ref for s in rows]),
             "tit": stat([(s["pitch_meas"] - self.pitch_ref) * 180 / math.pi
                          for s in rows]),
             "err": stat([s["err"] for s in rows]),
             "base": stat([s.get("base_dev_deg", 0.0) for s in rows]),
-            # 记录点按定义就落在射线上，所以侧向基准是 0
-            "lat": stat([s.get("lat_meas", 0.0) for s in rows]),
+            # 侧向没有可测的量：base 是直接下发的关节角，不经过逆解
             "n": len(rows),
         }
 

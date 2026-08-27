@@ -732,9 +732,12 @@ kp/ki 还跟 z 那一路共用，根本没法调。现在开成了四个字段�
 判据   关节限位 / 预测刹车 / 负载碰撞 / |Σ-Σ0| / 堵转     全在关节空间
 ```
 
-**删掉的笛卡尔判据**：偏离平面 `plane_tol`、侧向偏离 `lat_meas`、
-base 角由 `atan2(y,x)` 推算、最小半径 80mm、`atan2` 与 base 方向一致性。
-侧向闭环整条也不需要了 —— base 是直接下发的关节角，没有逆解歧义。
+**删掉的笛卡尔判据**（后来连代码一起删了，不只是"不生效"）：
+偏离平面 `plane_tol`、侧向偏离 `lat_meas`、base 角由 `atan2(y,x)` 推算、
+最小半径 80mm、`atan2` 与 base 方向一致性、`axis_mode` 本身、
+侧向闭环 `lock_base`/`pi_lat`、`pitch_source`（关节空间没有字段歧义）、
+`kinematics` 里的 `max_horizontal_reach` / `reach_report` / `check_start_pose`。
+`horizontal_reach.py` 从 1733 行瘦到 1587 行。
 
 保留的只有 z 塌陷硬保护（安全功能），但改成**用我们自己的正解从实测关节角
 算腕心高度**，不读固件的 xyz。

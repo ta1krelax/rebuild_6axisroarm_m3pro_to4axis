@@ -125,7 +125,7 @@ def tip_height(model, tool, z_flange, tit):
     return z_flange + model.tool_offset(tit, tool)[1]
 
 
-def analyse(samples, home_z, theta0, phase="前伸", cycle=None, pass_no=None,
+def analyse(samples, home_z, theta0=None, phase="前伸", cycle=None, pass_no=None,
             model=None, tool=None, tit0=None):
     """把一趟运动的采样算成一组指标。
 
@@ -157,17 +157,21 @@ def analyse(samples, home_z, theta0, phase="前伸", cycle=None, pass_no=None,
         out["why"] = f"中段只有 {len(core)} 个新反馈帧（要 {MIN_CORE_FRAMES}）"
         return out
 
-    ct, cs = math.cos(theta0), math.sin(theta0)
-    # 高度信号按模式选：关节空间模式控制的是**腕心高度**（zw_meas，参考 zw0），
-    # 采样里的 z_meas 仍是固件报的那个幻影点，两者差一个 L3 量级的常数（~172mm）。
-    # 混用的话统计全废。`home_z` 由调用方传对应的参考值（rc.z_ref）。
-    jm = bool(core[0].get("joint_mode", 0))
-    zkey = "zw_meas" if jm and "zw_meas" in core[0] else "z_meas"
+    # 高度信号：关节空间控制的是**腕心高度** zw_meas（参考 rc.z_ref）。
+    # 采样里还留着固件报的 z_meas（那个幻影夹爪尖），两者差一个 L3 量级的
+    # 常数（~172mm），混用统计直接废。
+    # `zw_meas` 缺失 = 笛卡尔时代的老 CSV，退回 z_meas，这样历史数据还能离线复算。
+    jm = "zw_meas" in core[0]
+    zkey = "zw_meas" if jm else "z_meas"
     # 全部从原始反馈重算，绕开 EMA
     dz = [r[zkey] - home_z for r in core]
-    # 关节模式下 base 是直接下发的关节角，侧向恒等于 0，没有可测的量
-    lat = ([0.0] * len(core) if jm
-           else [-r["x_meas"] * cs + r["y_meas"] * ct for r in core])
+    # 侧向没有可测的量：base 是直接下发的关节角，不经过逆解。
+    # 老 CSV 里有 lat_meas 的话照旧算，方便回看历史数据。
+    if jm or theta0 is None:
+        lat = [0.0] * len(core)
+    else:
+        ct, cs = math.cos(theta0), math.sin(theta0)
+        lat = [-r["x_meas"] * cs + r["y_meas"] * ct for r in core]
     s_r = [r["s_raw"] for r in core]
 
     jit_dz = _rms(bandpass(dz))
@@ -193,7 +197,6 @@ def analyse(samples, home_z, theta0, phase="前伸", cycle=None, pass_no=None,
         # 直线度（慢漂移），是另一件事，单独报
         "dz_core": _stat(dz),
         "dz_all": _stat([r[zkey] - home_z for r in fresh]),
-        "joint_mode": int(jm),
         # 靠近极限那一截：用户明确允许它抖、也不要求微调，所以不进目标函数，
         # 但要单独报出来 —— 不然"冻结修正"的代价就看不见了
         "dz_tail": _stat([r[zkey] - home_z for r in fresh
@@ -216,7 +219,7 @@ def analyse(samples, home_z, theta0, phase="前伸", cycle=None, pass_no=None,
     if tit0 is not None:
         # 关节模式下参考量是 Σ=qs+qe+qw，采样里对应 sigma_meas；
         # 笛卡尔模式下是 tit。两者差 90°，用错了误差会直接偏 90°。
-        akey = "sigma_meas" if (jm and "sigma_meas" in core[0]) else "tit_meas"
+        akey = "sigma_meas" if "sigma_meas" in core[0] else "tit_meas"
         te = [math.degrees(r[akey] - tit0) for r in core]
         out.update({
             "tit_err_core": _stat(te),

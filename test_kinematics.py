@@ -75,41 +75,58 @@ def test_ik_roundtrip(m):
 
 
 def test_reach_monotone(m):
-    head("3) 可用行程：单调、随姿态变化合理")
+    head("3) 可用行程：单调、随姿态变化合理（关节空间）")
     JL = {"shoulder": (-1.57, 1.57), "elbow": (0.0, 3.14), "wrist": (-1.57, 1.57)}
     bands = K.bands_from_limits(JL, 0.95)
-    s1, _ = K.max_horizontal_reach(m, 200.0, 148.0, 0.0, bands)
-    s2, _ = K.max_horizontal_reach(m, 250.0, 148.0, 0.0, bands)
-    ok(s1 > s2, "起始半径越大、还能伸的越少", f"{s1:.1f}mm vs {s2:.1f}mm")
-    ok(abs((200.0 + s1) - (250.0 + s2)) < 1.0,
-       "两者的终点半径应该几乎相同", f"{200 + s1:.1f} vs {250 + s2:.1f}mm")
-    # 到位那一点必须仍然可行，再往外一点必须不可行
-    sol = m.ik_plane(200.0 + s1 - 0.2, 148.0, 0.0)
-    bad = m.ik_plane(200.0 + s1 + 2.0, 148.0, 0.0)
-    inside = sol is not None and all(
+    R = math.radians
+
+    def reach(qs, qe, qw):
+        return K.max_reach_joint(m, R(qs), R(qe), R(qw), bands)[0]
+
+    # 腕心起始半径越大，还能往外走的越少；而且两者的终点半径应该几乎相同
+    a = reach(-30, 140, 70)
+    b = reach(-10, 120, 70)
+    rwa = m.wrist_center(R(-30), R(140))[0]
+    rwb = m.wrist_center(R(-10), R(120))[0]
+    ok(rwb > rwa, "第二个姿态腕心更靠外", f"{rwa:.1f} vs {rwb:.1f}mm")
+    ok(b < a, "腕心越靠外、还能伸的越少", f"{a:.1f}mm vs {b:.1f}mm")
+
+    # 到位那一点仍然可行，再往外一点不可行
+    sigma = R(-30 + 140 + 70)
+    rw0, zw0 = m.wrist_center(R(-30), R(140))
+    inside = m.joints_for_reach(rw0 + a - 0.2, zw0, sigma)
+    outside = m.joints_for_reach(rw0 + a + 3.0, zw0, sigma)
+    inb = lambda sol: sol is not None and all(
         bands[k][0] <= q <= bands[k][1]
         for k, q in zip(("shoulder", "elbow", "wrist"), sol))
-    outside = bad is None or not all(
-        bands[k][0] <= q <= bands[k][1]
-        for k, q in zip(("shoulder", "elbow", "wrist"), bad))
-    ok(inside, "极限内侧可行")
-    ok(outside, "极限外侧不可行")
-    rep = K.reach_report(m, 200.0, 148.0, 0.0, bands, 0.70)
+    ok(inb(inside), "极限内侧可行")
+    ok(not inb(outside), "极限外侧不可行")
+
+    rep = K.reach_report_joint(m, R(-30), R(140), R(70), bands, 0.70)
     ok(abs(rep["s_target"] - 0.70 * rep["s_geom"]) < 1e-9, "70% 就是 70%",
        f"{rep['s_target']:.1f} / {rep['s_geom']:.1f}mm")
     # 关节行程收紧，可用行程不该变大
     tight = K.bands_from_limits(JL, 0.60)
-    s3, _ = K.max_horizontal_reach(m, 200.0, 148.0, 0.0, tight)
-    ok(s3 <= s1 + 1e-9, "关节可用区间收紧后行程不增", f"{s3:.1f} <= {s1:.1f}mm")
+    s3 = K.max_reach_joint(m, R(-30), R(140), R(70), tight)[0]
+    ok(s3 <= a + 1e-9, "关节可用区间收紧后行程不增", f"{s3:.1f} <= {a:.1f}mm")
+    # 沿途姿态必须恒定 —— 这是"朝向不变"的几何保证
+    worst = 0.0
+    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+        sol = m.joints_for_reach(rw0 + frac * a, zw0, sigma)
+        if sol:
+            worst = max(worst, abs(sum(sol) - sigma))
+    ok(worst < 1e-12, "全程三轴之和恒等于 Σ0", f"最大偏差 {math.degrees(worst):.2e}°")
 
 
 JL_W = (-1.57, 1.57)          # wrist 的关节行程（弧度），和 roarm_m3 一致
 
 
 def test_start_pose_guard(m):
-    head("3b) 起始姿态校验：拦折到反侧，但**不**拦末端朝下")
+    head("3b) 起始姿态校验：只查关节空间的两条，不查任何笛卡尔量")
     from horizontal_reach import HomePose
     R = math.radians
+    bands = K.bands_from_limits(
+        {"shoulder": (-1.57, 1.57), "elbow": (0.0, 3.14), "wrist": JL_W}, 0.95)
 
     def mk(qb, qs, qe, qw):
         x, y, z, tit = m.fk(R(qb), R(qs), R(qe), R(qw))
@@ -118,60 +135,34 @@ def test_start_pose_guard(m):
                         joints={"base": R(qb), "shoulder": R(qs), "elbow": R(qe),
                                 "wrist": R(qw), "roll": 0.0, "hand": 3.14})
 
-    # 真机上出现过的姿态：base -90、wrist +69.3 -> 末端折回轴心反侧，
-    # 末端朝上 96.7°，atan2(y,x) 和 base 差 180°。
-    # 照这个姿态"前伸"，固件逆解会把底座转 180°。三条都必须报出来。
-    bad = mk(-90.0, -35.1, 152.5, 69.3)
-    probs, notes = K.check_start_pose(m, bad)
-    ok(len(probs) == 2, "折到反侧的姿态：两条硬问题都报出来",
-       f"报了 {len(probs)} 条: " + " | ".join(x[:28] for x in probs))
-    ok(any("轴心" in x for x in probs), "  报了离轴心太近")
-    ok(any("底座转" in x for x in probs), "  报了会变成底座大回转")
-    ok(any("-27.4" in x for x in notes), "  提示里给出了让 tit=0 的 wrist 值",
-       [x[-40:] for x in notes][:1])
+    # 用户报的那个被误拒的姿态：固件那个幻影点离底座轴心只有 0.8mm、
+    # atan2(y,x) 和 base 差 180°。笛卡尔判据会否掉它，关节判据必须放行 ——
+    # 它物理上有 287mm 可用行程。
+    folded = mk(-88.2, -33.4, 150.2, 66.8)
+    probs, notes = K.check_start_pose_joint(m, folded, bands)
+    ok(not probs, "被笛卡尔判据误拒的姿态现在放行",
+       f"幻影点离轴心 {math.hypot(folded.x, folded.y):.1f}mm；" + "; ".join(probs))
+    s_max, why = K.max_reach_joint(m, folded.joints["shoulder"],
+                                   folded.joints["elbow"],
+                                   folded.joints["wrist"], bands)
+    ok(s_max > 250.0, "  而且确实有可用行程", f"{s_max:.1f}mm，卡在 {why}")
+    ok(any("Σ" in x for x in notes), "  提示里报了姿态 Σ", notes[:1])
 
-    # 只改 wrist 就应该放行，而且方向和 base 一致
-    good = mk(-90.0, -35.1, 152.5, -27.4)
-    p_ok, _ = K.check_start_pose(m, good)
-    ok(not p_ok, "只把 wrist 改成 -27.4 就放行",
-       f"tit={math.degrees(good.tit):+.2f}° r={math.hypot(good.x, good.y):.1f}mm")
-    ok(abs(math.degrees(math.atan2(good.y, good.x)) + 90.0) < 0.1,
-       "  前伸方向和 base 关节角一致",
-       f"atan2={math.degrees(math.atan2(good.y, good.x)):+.2f}°")
+    # 关节已经出界的姿态必须拦
+    bad = mk(-90.0, -88.0, 170.0, 84.0)
+    p2, _ = K.check_start_pose_joint(m, bad, bands)
+    ok(bool(p2), "关节出界的姿态被拦", "; ".join(x[:40] for x in p2))
 
-    # 歪 20° 不拦：水平前伸要的是"姿态恒定"，不是"末端水平"
-    tilt = mk(-90.0, -35.1, 152.5, -7.4)
-    p2, n2 = K.check_start_pose(m, tilt)
-    ok(not p2, "末端歪 20° 不拦（只给提示）", f"提示 {len(n2)} 条")
-    ok(len(n2) == 1 and "转接座" in n2[0], "  提示里说明了转接座的情况")
-
-    # 姿态明显不水平 —— 装了转接座就是这个工况（转接座出那 90°，wrist 本身
-    # 还在正常行程里）。这些都必须放行，而且可用行程照样算得出来：
-    # kinematics 全程用 tit0 参与逆解，不假设它是 0。
-    bands = K.bands_from_limits(
-        {"shoulder": (-1.57, 1.57), "elbow": (0.0, 3.14), "wrist": JL_W}, 0.95)
-    for qw_t, label in ((-80.0, "末端大幅朝下"), (-55.0, "末端朝下"),
-                        (20.0, "末端朝上")):
+    # 末端朝下 / 朝上都放行（装转接座是正常工况）
+    for qw_t, label in ((-80.0, "末端大幅朝下"), (20.0, "末端朝上")):
         d = mk(-90.0, -35.1, 152.5, qw_t)
-        pd, nd = K.check_start_pose(m, d)
-        ok(not pd, f"{label}（wrist {qw_t:+.0f}°, tit {math.degrees(d.tit):+.1f}°）放行",
-           f"r={math.hypot(d.x, d.y):.1f}mm z={d.z:.1f}mm  " + (pd[0][:40] if pd else ""))
-        rep = K.reach_report(m, math.hypot(d.x, d.y), d.z, d.tit, bands, 0.70)
-        ok(rep["s_geom"] > 20.0, f"  {label} 照样算得出可用行程",
-           f"几何 {rep['s_geom']:.1f}mm，70% = {rep['s_target']:.1f}mm，"
-           f"到位 s/e/w = {rep['q_target_deg']}")
-        # 走到终点时三轴之和必须还是原来那个（= 姿态恒定 = tit 不变）
-        if rep["q_target_deg"]:
-            qs2, qe2, qw2 = rep["q_target_deg"]
-            tit_end = qs2 + qe2 + qw2 - 90.0
-            ok(abs(tit_end - math.degrees(d.tit)) < 0.05,
-               "  到位时三轴之和不变（姿态恒定）",
-               f"起点 tit {math.degrees(d.tit):+.2f}° -> 终点 {tit_end:+.2f}°")
+        pd, _ = K.check_start_pose_joint(m, d, bands)
+        ok(not pd, f"{label}（wrist {qw_t:+.0f}°）放行", "; ".join(pd))
 
     # 调参真实用过的起点必须放行
     real = mk(-84.2, -34.7, 144.5, -20.5)
-    p3, _ = K.check_start_pose(m, real)
-    ok(not p3, "调参实际用的起点放行", f"tit={math.degrees(real.tit):+.2f}°")
+    p3, _ = K.check_start_pose_joint(m, real, bands)
+    ok(not p3, "调参实际用的起点放行")
 
 
 def test_bandpass():

@@ -847,25 +847,13 @@ class RoArmGUI(tk.Tk):
                                        wraplength=340, justify="left", font=("", 8))
         self.rc_stroke_lbl.grid(row=row, column=0, columnspan=4, sticky="w")
         row += 1
-        ttk.Label(mo, text="方向").grid(row=row, column=0, sticky="w")
-        self.rc_axis = tk.StringVar(value="joint")
-        ttk.Radiobutton(mo, text="关节空间直驱（推荐：不走固件笛卡尔通路）",
-                        variable=self.rc_axis, value="joint",
-                        command=self._reach_axis_hint).grid(
-            row=row, column=1, columnspan=3, sticky="w")
-        row += 1
-        ttk.Radiobutton(mo, text="沿底座朝向（base 角不变）", variable=self.rc_axis,
-                        value="radial", command=self._reach_axis_hint).grid(
-            row=row, column=1, columnspan=3, sticky="w")
-        row += 1
-        ttk.Radiobutton(mo, text="沿世界 X 轴（锁 y/z；base≠0 时 base 会转）",
-                        variable=self.rc_axis, value="x",
-                        command=self._reach_axis_hint).grid(
-            row=row, column=1, columnspan=3, sticky="w")
-        row += 1
-        self.rc_axis_hint = ttk.Label(mo, text="", foreground="#cc6600", wraplength=340,
-                                      justify="left", font=("", 8))
-        self.rc_axis_hint.grid(row=row, column=0, columnspan=4, sticky="w")
+        # 只有关节空间直驱一种模式了（笛卡尔那套已删，见 docs/FINDINGS.md）
+        ttk.Label(mo, foreground="#227722", font=("", 8), wraplength=340,
+                  justify="left",
+                  text="关节空间直驱：base 关节角直接下发保持不变，"
+                       "qs+qe+qw 恒定（= 朝向不变），腕心沿水平线前伸。"
+                       "PC 端自己算逆解发 T:102，不走固件的笛卡尔通路。"
+                  ).grid(row=row, column=0, columnspan=4, sticky="w", pady=(2, 4))
         row += 1
         self.rc_return = tk.BooleanVar(value=True)
         ttk.Checkbutton(mo, text="到极限停留后自动返回初始位置",
@@ -882,7 +870,6 @@ class RoArmGUI(tk.Tk):
             ("指令超前上限 mm", "windup_limit", _RC.windup_limit, 2, 120, 1),
             ("再允许滞后 s", "lag_allow_s", _RC.lag_allow_s, 0.0, 2.0, 0.05),
             ("连续超限拍数", "track_err_ticks", 5, 1, 50, 1),
-            ("偏离平面容差 mm", "plane_tol", 60.0, 3, 200, 1),
             ("直线度公差 mm", "z_tol", 2.0, 0.2, 30, 0.2),
             ("硬保护 mm", "z_hard", 15.0, 3, 80, 1),
         ):
@@ -904,24 +891,15 @@ class RoArmGUI(tk.Tk):
         ttk.Checkbutton(sa, text="开跑前做空指令自检",
                         variable=self.rc_preflight).grid(row=row, column=0, columnspan=3, sticky="w")
         row += 1
-        ttk.Label(sa, text="俯仰来源").grid(row=row, column=0, sticky="w")
-        self.rc_pitch = tk.StringVar(value="tit")
-        ttk.Radiobutton(sa, text="tit", variable=self.rc_pitch,
-                        value="tit").grid(row=row, column=1, sticky="w")
-        ttk.Radiobutton(sa, text="t", variable=self.rc_pitch,
-                        value="t").grid(row=row, column=2, sticky="w")
-
         # ---- 闭环 ----
         cl = ttk.LabelFrame(f, text="④ 反馈闭环与抖动抑制", padding=6)
         cl.pack(fill=tk.X)
         self.rc_lock = tk.BooleanVar(value=True)
-        self.rc_lock_base = tk.BooleanVar(value=True)
-        self.rc_lock_pitch = tk.BooleanVar(value=False)
+        self.rc_lock_pitch = tk.BooleanVar(value=True)
         self.rc_drive_cl = tk.BooleanVar(value=False)
         self.rc_windup = tk.BooleanVar(value=True)
-        ttk.Checkbutton(cl, text="锁定 y/z", variable=self.rc_lock).grid(row=0, column=0, sticky="w")
-        ttk.Checkbutton(cl, text="锁定 base 角", variable=self.rc_lock_base).grid(row=0, column=1, sticky="w", padx=8)
-        ttk.Checkbutton(cl, text="锁定末端俯仰", variable=self.rc_lock_pitch).grid(row=0, column=2, sticky="w", padx=8)
+        ttk.Checkbutton(cl, text="锁定腕心高度", variable=self.rc_lock).grid(row=0, column=0, sticky="w")
+        ttk.Checkbutton(cl, text="锁定姿态 Σ=qs+qe+qw", variable=self.rc_lock_pitch).grid(row=0, column=1, sticky="w", padx=8)
         ttk.Checkbutton(cl, text="前伸方向闭环", variable=self.rc_drive_cl).grid(row=0, column=3, sticky="w", padx=8)
         ttk.Checkbutton(cl, text="抗指令饱和", variable=self.rc_windup).grid(row=0, column=4, sticky="w", padx=8)
         for i, (label, key, default, lo, hi, step) in enumerate((
@@ -1121,7 +1099,7 @@ class RoArmGUI(tk.Tk):
             self.rc_preset_lbl.config(text="自定义：下面的参数按你自己设的来。")
             return
         p = PRESETS[name]
-        flags = {"lock_axes": self.rc_lock, "lock_base": self.rc_lock_base,
+        flags = {"lock_axes": self.rc_lock,
                  "lock_pitch": self.rc_lock_pitch, "lag_ff_auto": self.rc_ff_auto,
                  "probe_first": self.rc_probe, "use_z_guard": self.rc_zguard,
                  "droop_ff": self.rc_droop_ff, "droop_learn": self.rc_droop_learn,
@@ -1188,21 +1166,14 @@ class RoArmGUI(tk.Tk):
              for k in ("shoulder", "elbow", "wrist")}, frac_limit)
         # 关节模式下**不查任何笛卡尔量** —— 那些判据用的是固件那个幻影夹爪尖
         # 的坐标，手臂折回来时会把物理上完全能跑的姿态否掉。
-        joint_mode = self.rc_axis.get() == "joint"
-        if joint_mode:
-            probs, notes = K.check_start_pose_joint(model, h, bands)
-        else:
-            probs, notes = K.check_start_pose(model, h)
+        probs, notes = K.check_start_pose_joint(model, h, bands)
         if probs:
             return None, "起始姿态不能用：\n" + "\n".join("· " + x for x in probs)
         for x in notes:
             self.log(f"[前伸] 提示：{x}", "sys")
-        if joint_mode:
-            j2 = h.joints
-            rep = K.reach_report_joint(model, j2["shoulder"], j2["elbow"],
-                                       j2["wrist"], bands, frac)
-        else:
-            rep = K.reach_report(model, h.radius, h.z, h.tit, bands, frac)
+        j2 = h.joints
+        rep = K.reach_report_joint(model, j2["shoulder"], j2["elbow"],
+                                   j2["wrist"], bands, frac)
         msg = (f"正解自检 {err:.3f}mm   几何可用行程 {rep['s_geom']:.1f}mm"
                f"（卡在: {rep['limiter']}）\n"
                f"终点 = {frac * 100:.0f}% × {rep['s_geom']:.1f} = "
@@ -1230,34 +1201,14 @@ class RoArmGUI(tk.Tk):
         cap = max(self.rc_vals["max_travel"].get(), stroke * 1.12)
         self.rc_vals["max_travel"].set(round(cap, 0))
 
-    def _reach_axis_hint(self):
-        """base 角不为 0 时，提醒"沿世界 X 轴"会把 base 转过去。"""
-        h = self.reach_home
-        base_deg = (h.theta * DEG) if h else (
-            math.degrees(math.atan2(self.fb["y"], self.fb["x"])) if self.fb else 0.0)
-        if self.rc_axis.get() == "joint":
-            self.rc_axis_hint.config(
-                text="关节空间直驱：base 关节角直接下发保持不变，"
-                     "qs+qe+qw 恒定（= 朝向不变），腕心沿水平线前伸。"
-                     "不使用固件的笛卡尔逆解，也没有基于末端 xyz 的判据。",
-                foreground="#227722")
-            return
-        if self.rc_axis.get() == "x" and abs(base_deg) > 1.0:
-            self.rc_axis_hint.config(
-                text=f"⚠ 当前底座朝向 {base_deg:.1f}°，沿世界 X 轴前伸会让 base 角一路转向 0°。"
-                     f"要保持 base 不变，请选“沿底座朝向”。")
-        else:
-            self.rc_axis_hint.config(text="")
-
     def _reach_record_home(self):
         if not self.fb:
             self.log("还没有反馈，无法记录", "err")
             return
-        self.reach_home = HomePose.from_feedback(self.fb, self.rc_pitch.get())
+        self.reach_home = HomePose.from_feedback(self.fb)
         self.reach_home_lbl.config(text="初始位置：" + self.reach_home.describe(),
                                    foreground="#227722")
         self.log(f"已记录水平初始位置（底座朝向 {self.reach_home.theta * DEG:.2f}°）", "sys")
-        self._reach_axis_hint()
 
     def _reach_go_home(self):
         if self.reach_home is None:
@@ -1275,7 +1226,6 @@ class RoArmGUI(tk.Tk):
     def _reach_config(self):
         v = {k: var.get() for k, var in self.rc_vals.items()}
         return ReachConfig(
-            axis_mode=self.rc_axis.get(),
             profile=self._profile_map[self.rc_profile.get()],
             rate_hz=v["rate_hz"], fb_divisor=max(1, int(v["fb_divisor"])),
             max_vel=v["max_vel"], max_acc=v["max_acc"],
@@ -1284,19 +1234,18 @@ class RoArmGUI(tk.Tk):
             lookahead_brake=self.rc_lookahead.get(),
             track_err_limit=v["windup_limit"] + 3.0,
             track_err_ticks=int(v["track_err_ticks"]),
-            plane_tol=v["plane_tol"], load_limit=int(v["load_limit"]),
+            load_limit=int(v["load_limit"]),
             use_load_limit=self.rc_load.get(),
             collide_ticks=max(1, int(v["collide_ticks"])),
             collide_backoff_mm=v["collide_backoff_mm"],
             collide_hold_s=v["collide_hold_s"], retrace_vel=v["retrace_vel"],
             ema_alpha=v["ema_alpha"], lock_axes=self.rc_lock.get(),
-            lock_base=self.rc_lock_base.get(),
             lock_pitch=self.rc_lock_pitch.get(), drive_closed_loop=self.rc_drive_cl.get(),
             kp=v["kp"], ki=v["ki"], deadband_mm=v["deadband_mm"],
             corr_limit=v["corr_limit"],
             anti_windup=self.rc_windup.get(), windup_limit=v["windup_limit"],
             lag_allow_s=v["lag_allow_s"],
-            pitch_source=self.rc_pitch.get(), preflight=self.rc_preflight.get(),
+            preflight=self.rc_preflight.get(),
             dwell_s=v["dwell_s"], return_home=self.rc_return.get(),
             settle_s=v["settle_s"],
             lag_ff=v["lag_ff"], lag_ff_auto=self.rc_ff_auto.get(),
@@ -1426,8 +1375,8 @@ class RoArmGUI(tk.Tk):
         cfg_tol = self.rc_vals["z_tol"].get()
         txt = (f"正式前伸段 {st['n']} 拍  "
                f"跟踪误差 均值 {st['err']['mean']:.2f} / σ {st['err']['std']:.2f}mm   "
-               f"侧向 峰峰 {st['lat']['pp']:.2f}mm   base 角 峰峰 {st['base']['pp']:.3f}°   "
-               f"末端倾角 峰峰 {st['tit']['pp']:.2f}°")
+               f"base 关节 峰峰 {st['base']['pp']:.3f}°   "
+               f"姿态 Σ 峰峰 {st['tit']['pp']:.2f}°")
         main = [s for s in self.reach.samples if s["phase"] == "前伸" and "dz" in s]
         if main:
             by_cycle = {}
