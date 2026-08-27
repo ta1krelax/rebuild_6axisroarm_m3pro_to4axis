@@ -848,7 +848,12 @@ class RoArmGUI(tk.Tk):
         self.rc_stroke_lbl.grid(row=row, column=0, columnspan=4, sticky="w")
         row += 1
         ttk.Label(mo, text="方向").grid(row=row, column=0, sticky="w")
-        self.rc_axis = tk.StringVar(value="radial")
+        self.rc_axis = tk.StringVar(value="joint")
+        ttk.Radiobutton(mo, text="关节空间直驱（推荐：不走固件笛卡尔通路）",
+                        variable=self.rc_axis, value="joint",
+                        command=self._reach_axis_hint).grid(
+            row=row, column=1, columnspan=3, sticky="w")
+        row += 1
         ttk.Radiobutton(mo, text="沿底座朝向（base 角不变）", variable=self.rc_axis,
                         value="radial", command=self._reach_axis_hint).grid(
             row=row, column=1, columnspan=3, sticky="w")
@@ -1137,6 +1142,20 @@ class RoArmGUI(tk.Tk):
                 self.rc_vals[k].set(v)
         self.rc_preset_lbl.config(text=f"{name.upper()}：{p['_desc']}")
 
+    def _link_model(self):
+        """连杆模型，加载一次缓存住。关节空间模式必须有它才能算逆解。"""
+        if getattr(self, "_model_cache", None) is None:
+            try:
+                import json
+                import kinematics as K
+                with open("data/link_model.json", encoding="utf-8") as fp:
+                    self._model_cache = K.LinkModel.from_dict(json.load(fp))
+            except Exception as exc:
+                self.log(f"[前伸] 读不到 data/link_model.json：{exc}"
+                         f"（关节空间模式需要它，先跑 py kinematics.py）", "err")
+                self._model_cache = None
+        return self._model_cache
+
     def _reach_geom_stroke(self, frac):
         """按记录的起始姿态算"保持末端水平还能伸多远"，返回 (终点mm, 说明)。
 
@@ -1163,16 +1182,27 @@ class RoArmGUI(tk.Tk):
         if err > 2.0:
             return None, (f"连杆模型和固件报的 xyz 差 {err:.1f}mm，行程算不准。"
                           f"先跑 py kinematics.py 重新标定。")
-        probs, notes = K.check_start_pose(model, h)
-        if probs:
-            return None, "起始姿态不能用：\n" + "\n".join("· " + x for x in probs)
-        for x in notes:
-            self.log(f"[前伸] 提示：{x}", "sys")
         frac_limit = self.rc_vals["joint_limit_frac"].get() / 100.0
         bands = K.bands_from_limits(
             {k: JOINT_LIMITS_RAD[Joint[k.upper()]]
              for k in ("shoulder", "elbow", "wrist")}, frac_limit)
-        rep = K.reach_report(model, h.radius, h.z, h.tit, bands, frac)
+        # 关节模式下**不查任何笛卡尔量** —— 那些判据用的是固件那个幻影夹爪尖
+        # 的坐标，手臂折回来时会把物理上完全能跑的姿态否掉。
+        joint_mode = self.rc_axis.get() == "joint"
+        if joint_mode:
+            probs, notes = K.check_start_pose_joint(model, h, bands)
+        else:
+            probs, notes = K.check_start_pose(model, h)
+        if probs:
+            return None, "起始姿态不能用：\n" + "\n".join("· " + x for x in probs)
+        for x in notes:
+            self.log(f"[前伸] 提示：{x}", "sys")
+        if joint_mode:
+            j2 = h.joints
+            rep = K.reach_report_joint(model, j2["shoulder"], j2["elbow"],
+                                       j2["wrist"], bands, frac)
+        else:
+            rep = K.reach_report(model, h.radius, h.z, h.tit, bands, frac)
         msg = (f"正解自检 {err:.3f}mm   几何可用行程 {rep['s_geom']:.1f}mm"
                f"（卡在: {rep['limiter']}）\n"
                f"终点 = {frac * 100:.0f}% × {rep['s_geom']:.1f} = "
@@ -1205,6 +1235,13 @@ class RoArmGUI(tk.Tk):
         h = self.reach_home
         base_deg = (h.theta * DEG) if h else (
             math.degrees(math.atan2(self.fb["y"], self.fb["x"])) if self.fb else 0.0)
+        if self.rc_axis.get() == "joint":
+            self.rc_axis_hint.config(
+                text="关节空间直驱：base 关节角直接下发保持不变，"
+                     "qs+qe+qw 恒定（= 朝向不变），腕心沿水平线前伸。"
+                     "不使用固件的笛卡尔逆解，也没有基于末端 xyz 的判据。",
+                foreground="#227722")
+            return
         if self.rc_axis.get() == "x" and abs(base_deg) > 1.0:
             self.rc_axis_hint.config(
                 text=f"⚠ 当前底座朝向 {base_deg:.1f}°，沿世界 X 轴前伸会让 base 角一路转向 0°。"
@@ -1305,7 +1342,7 @@ class RoArmGUI(tk.Tk):
         cfg = self._reach_config()
         self.reach_samples.clear()
         self.reach = HorizontalReach(
-            self.arm, self.reach_home, cfg, limits,
+            self.arm, self.reach_home, cfg, limits, model=self._link_model(),
             on_event=lambda m, l="info": self.reach_q.put(("event", l, m)),
             on_sample=lambda s: self.reach_q.put(("sample", s)),
             on_phase=lambda p: self.reach_q.put(("phase", p)),
@@ -1434,8 +1471,8 @@ class RoArmGUI(tk.Tk):
                 model = tool = None
         cyc = rc.samples[-1].get("cycle", 1)
         try:
-            r = M.analyse(rc.samples, h.z, h.theta, cycle=cyc,
-                          model=model, tool=tool, tit0=h.t)
+            r = M.analyse(rc.samples, rc.z_ref, h.theta, cycle=cyc,
+                          model=model, tool=tool, tit0=rc.pitch_ref)
         except Exception as exc:
             return f"\n（中段指标算不出来：{exc}）"
         if not r.get("ok"):

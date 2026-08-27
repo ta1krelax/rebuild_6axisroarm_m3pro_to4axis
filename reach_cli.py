@@ -84,7 +84,11 @@ def main():
     p.add_argument("--port", default=None)
     p.add_argument("--profile", default="scurve",
                    choices=[k for k, _, _ in profile_choices()])
-    p.add_argument("--axis", default="radial", choices=("radial", "x"))
+    p.add_argument("--axis", default="joint",
+                   choices=("joint", "radial", "x"),
+                   help="joint=关节空间直驱（推荐）：PC 端算逆解发 T:102，"
+                        "不走固件笛卡尔通路，也就没有那些拿幻影夹爪尖坐标"
+                        "算的判据")
     p.add_argument("--vel", type=float, default=60.0)
     p.add_argument("--acc", type=float, default=120.0)
     p.add_argument("--jerk", type=float, default=600.0)
@@ -199,8 +203,9 @@ def main():
     if args.auto_stroke:
         # 保持末端水平能伸多远，是被连杆长度和关节行程唯一确定的 —— 算出来就行，
         # 不用人拍一个 --travel 再靠运行时判据去撞极限。
+        # 注意别在这里再 import kinematics as K：函数里出现一次局部绑定，
+        # 整个 main() 里的 K 就都变成局部名，没走到这个分支时模块级的 K 就没了。
         import json
-        import kinematics as K
         with open("data/link_model.json", encoding="utf-8") as fp:
             model = K.LinkModel.from_dict(json.load(fp))
         j = home.joints
@@ -211,7 +216,14 @@ def main():
                   f"先跑 py kinematics.py 重新标定。")
             arm.close()
             return 2
-        probs, notes = K.check_start_pose(model, home)
+        if cfg.axis_mode == "joint":
+            probs, notes = K.check_start_pose_joint(
+                model, home,
+                K.bands_from_limits(
+                    {k: v for k, v in JOINT_LIMITS.items() if k != "base"},
+                    cfg.joint_limit_frac))
+        else:
+            probs, notes = K.check_start_pose(model, home)
         for x in notes:
             print("  提示：" + x)
         if probs:
@@ -223,8 +235,13 @@ def main():
         bands = K.bands_from_limits(
             {k: v for k, v in JOINT_LIMITS.items() if k != "base"},
             cfg.joint_limit_frac)
-        rep = K.reach_report(model, home.radius, home.z, home.tit,
-                             bands, args.auto_stroke)
+        if cfg.axis_mode == "joint":
+            j = home.joints
+            rep = K.reach_report_joint(model, j["shoulder"], j["elbow"],
+                                       j["wrist"], bands, args.auto_stroke)
+        else:
+            rep = K.reach_report(model, home.radius, home.z, home.tit,
+                                 bands, args.auto_stroke)
         cfg.stroke_mm = min(rep["s_target"], args.travel)
         cfg.max_travel = max(args.travel, cfg.stroke_mm * 1.12)
         print(f"  正解自检 {err:.3f}mm   几何可用行程 {rep['s_geom']:.1f}mm"
@@ -252,7 +269,12 @@ def main():
           f"{'/学习中' if cfg.droop_learn else '/冻结'}  "
           f"冻结阈值 {cfg.corr_freeze_frac:.2f}")
 
-    rc = HorizontalReach(arm, home, cfg, JOINT_LIMITS,
+    _model = None
+    if cfg.axis_mode == "joint":
+        import json as _json
+        with open("data/link_model.json", encoding="utf-8") as _fp:
+            _model = K.LinkModel.from_dict(_json.load(_fp))
+    rc = HorizontalReach(arm, home, cfg, JOINT_LIMITS, model=_model,
                          on_event=lambda m, l="info": print(f"  [{l}] {m}", flush=True))
     if a_droop := args.droop_file:
         if os.path.exists(a_droop):
@@ -346,8 +368,9 @@ def main():
                         _tool = _K.Tool(cfg.tool_along, cfg.tool_perp)
                     except Exception:
                         _mdl = _tool = None
-                rep = _M.analyse(rc.samples, home.z, home.theta, cycle=last_cycle,
-                                 model=_mdl, tool=_tool, tit0=home.tit)
+                rep = _M.analyse(rc.samples, rc.z_ref, home.theta,
+                                 cycle=last_cycle, model=_mdl, tool=_tool,
+                                 tit0=rc.pitch_ref)
                 if rep.get("ok"):
                     print(f"  【中段抖动】总 {rep['jitter']:.3f}mm "
                           f"(dz {rep['jit_dz']:.3f} / 侧向 {rep['jit_lat']:.3f} / "

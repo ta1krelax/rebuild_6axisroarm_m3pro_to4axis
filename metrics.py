@@ -104,6 +104,15 @@ def core_window(rows, lead_mm=CORE_LEAD_MM, hi_frac=CORE_HI_FRAC):
                   "stroke": stroke}
 
 
+class Tool_like:
+    """只带 along/perp 两个字段的轻量工具偏置，避免 metrics 依赖 kinematics。"""
+
+    __slots__ = ("along", "perp")
+
+    def __init__(self, along, perp):
+        self.along, self.perp = along, perp
+
+
 def tip_height(model, tool, z_flange, tit):
     """法兰高度 + 姿态 -> 工具尖端的高度。
 
@@ -149,9 +158,16 @@ def analyse(samples, home_z, theta0, phase="前伸", cycle=None, pass_no=None,
         return out
 
     ct, cs = math.cos(theta0), math.sin(theta0)
+    # 高度信号按模式选：关节空间模式控制的是**腕心高度**（zw_meas，参考 zw0），
+    # 采样里的 z_meas 仍是固件报的那个幻影点，两者差一个 L3 量级的常数（~172mm）。
+    # 混用的话统计全废。`home_z` 由调用方传对应的参考值（rc.z_ref）。
+    jm = bool(core[0].get("joint_mode", 0))
+    zkey = "zw_meas" if jm and "zw_meas" in core[0] else "z_meas"
     # 全部从原始反馈重算，绕开 EMA
-    dz = [r["z_meas"] - home_z for r in core]
-    lat = [-r["x_meas"] * cs + r["y_meas"] * ct for r in core]
+    dz = [r[zkey] - home_z for r in core]
+    # 关节模式下 base 是直接下发的关节角，侧向恒等于 0，没有可测的量
+    lat = ([0.0] * len(core) if jm
+           else [-r["x_meas"] * cs + r["y_meas"] * ct for r in core])
     s_r = [r["s_raw"] for r in core]
 
     jit_dz = _rms(bandpass(dz))
@@ -175,12 +191,14 @@ def analyse(samples, home_z, theta0, phase="前伸", cycle=None, pass_no=None,
         "jitter": jitter, "jit_dz": jit_dz, "jit_lat": jit_lat, "jit_s": jit_s,
         "jit_cmd_s": jit_cmd_s, "jit_cmd_z": jit_cmd_z,
         # 直线度（慢漂移），是另一件事，单独报
-        "dz_core": _stat(dz), "dz_all": _stat([r["z_meas"] - home_z for r in fresh]),
+        "dz_core": _stat(dz),
+        "dz_all": _stat([r[zkey] - home_z for r in fresh]),
+        "joint_mode": int(jm),
         # 靠近极限那一截：用户明确允许它抖、也不要求微调，所以不进目标函数，
         # 但要单独报出来 —— 不然"冻结修正"的代价就看不见了
-        "dz_tail": _stat([r["z_meas"] - home_z for r in fresh
+        "dz_tail": _stat([r[zkey] - home_z for r in fresh
                           if r["s_raw"] > info["s_hi"]]),
-        "jit_tail": _rms(bandpass([r["z_meas"] - home_z for r in fresh
+        "jit_tail": _rms(bandpass([r[zkey] - home_z for r in fresh
                                    if r["s_raw"] > info["s_hi"]]))
         if sum(1 for r in fresh if r["s_raw"] > info["s_hi"]) >= 8 else 0.0,
         "lat_core": _stat(lat),
@@ -196,19 +214,27 @@ def analyse(samples, home_z, theta0, phase="前伸", cycle=None, pass_no=None,
     # 参考角用控制器实际锁的那个（home.t），不是"回位时量到的 tit" —— 两者能差
     # 0.5°，用错了会把一个工作正常的闭环误判成失效（踩过）。
     if tit0 is not None:
-        te = [math.degrees(r["tit_meas"] - tit0) for r in core]
+        # 关节模式下参考量是 Σ=qs+qe+qw，采样里对应 sigma_meas；
+        # 笛卡尔模式下是 tit。两者差 90°，用错了误差会直接偏 90°。
+        akey = "sigma_meas" if (jm and "sigma_meas" in core[0]) else "tit_meas"
+        te = [math.degrees(r[akey] - tit0) for r in core]
         out.update({
             "tit_err_core": _stat(te),
-            "tit_err_all": _stat([math.degrees(r["tit_meas"] - tit0) for r in fresh]),
+            "tit_err_all": _stat([math.degrees(r[akey] - tit0) for r in fresh]),
         })
 
     # ---- 挂了工具就再报一组**杆尖**指标 ----
     # 法兰的 dz 会低估杆尖的高度误差：姿态一动，杆尖就绕法兰摆 力臂×角度。
     # 这一组才是用户实际关心的直线度。
     if model is not None and tool is not None and (tool.along or tool.perp):
-        t0 = tit0 if tit0 is not None else core[0]["tit_meas"]
-        z0_tip = tip_height(model, tool, home_z, t0)
-        dz_tip = [tip_height(model, tool, r["z_meas"], r["tit_meas"]) - z0_tip
+        # 工具偏置是相对**幻影点**（固件那个不存在的夹爪尖）定义的，
+        # 而关节模式的高度基准是**腕心**，两者差一个 L3。所以关节模式下要把
+        # 偏置的 along 加上 L3 换算到腕心坐标系，否则算出来会差一百多毫米。
+        eff = (Tool_like(tool.along + model.L3, tool.perp) if jm else tool)
+        zbase = (lambda r: r["zw_meas"]) if jm else (lambda r: r["z_meas"])
+        t0 = core[0]["tit_meas"]
+        z0_tip = tip_height(model, eff, home_z, t0)
+        dz_tip = [tip_height(model, eff, zbase(r), r["tit_meas"]) - z0_tip
                   for r in core]
         jit_tip_dz = _rms(bandpass(dz_tip))
         out.update({

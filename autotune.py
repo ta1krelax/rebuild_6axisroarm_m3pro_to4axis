@@ -60,7 +60,7 @@ _MODEL = [None]        # 连杆模型，make_plan 里填进来，run_trial 报�
 def base_config(args, stroke):
     """所有试验共用的底子。只有被 overrides 显式改掉的项才会不同。"""
     return dict(
-        axis_mode="radial",
+        axis_mode=args.axis,
         rate_hz=args.rate, fb_divisor=args.fb_div,
         max_vel=args.vel, max_acc=100.0, max_jerk=400.0,
         stroke_mm=stroke,
@@ -185,7 +185,13 @@ def make_plan(arm, args, log):
     # "前伸"会变成底座 180° 大回转。
     # 注意**不查** tit 是否为 0：水平前伸要的是"姿态恒定"而不是"末端水平"，
     # 末端朝下（装了转接座）是正常工况。
-    probs, notes = K.check_start_pose(model, home, tit_note_deg=args.tit_note_deg)
+    bands = K.bands_from_limits(
+        {k: v for k, v in JOINT_LIMITS.items() if k != "base"}, args.limit_frac)
+    if args.axis == "joint":
+        probs, notes = K.check_start_pose_joint(model, home, bands)
+    else:
+        probs, notes = K.check_start_pose(model, home,
+                                          tit_note_deg=args.tit_note_deg)
     for x in notes:
         log("  提示：" + x, "warn")
     if probs:
@@ -193,9 +199,12 @@ def make_plan(arm, args, log):
                          + "\n".join("  · " + x for x in probs)
                          + "\n  先调好姿态：手动摆，或者用 --goto R,Z,0 挪过去。")
 
-    bands = K.bands_from_limits(
-        {k: v for k, v in JOINT_LIMITS.items() if k != "base"}, args.limit_frac)
-    rep = K.reach_report(model, home.radius, home.z, home.tit, bands, args.frac)
+    if args.axis == "joint":
+        j2 = home.joints
+        rep = K.reach_report_joint(model, j2["shoulder"], j2["elbow"], j2["wrist"],
+                                   bands, args.frac)
+    else:
+        rep = K.reach_report(model, home.radius, home.z, home.tit, bands, args.frac)
     stroke = min(rep["s_target"], args.travel_cap)
     if args.sim:
         stroke = min(args.travel_cap, 200.0)   # 仿真的连杆参数不是这一套
@@ -300,7 +309,7 @@ def run_trial(arm, home, cfg_kw, tag, args, log, droop_path=None,
               preflight=False, save_csv=True):
     cfg = ReachConfig(**cfg_kw)
     cfg.preflight = preflight
-    rc = HorizontalReach(arm, home, cfg, JOINT_LIMITS,
+    rc = HorizontalReach(arm, home, cfg, JOINT_LIMITS, model=_MODEL[0],
                          on_event=lambda m, l="info": log(f"    [{l}] {m}"))
     n_droop = 0
     if droop_path and os.path.exists(droop_path):
@@ -319,8 +328,8 @@ def run_trial(arm, home, cfg_kw, tag, args, log, droop_path=None,
 
     tool = (K.Tool(cfg.tool_along, cfg.tool_perp)
             if (cfg.tool_along or cfg.tool_perp) else None)
-    rep = M.analyse(rc.samples, home.z, home.theta, cycle=cfg.cycles,
-                    model=_MODEL[0], tool=tool, tit0=home.t)
+    rep = M.analyse(rc.samples, rc.z_ref, home.theta, cycle=cfg.cycles,
+                    model=_MODEL[0], tool=tool, tit0=rc.pitch_ref)
     # rc.reached 是**刹停触发那一刻**的实测行程，它含着一整个 v·τ 的跟踪滞后，
     # 所以关掉速度前馈时会显得"少走了 2mm"。真正的终点精度要看停留段结束时
     # 的位置 —— 舵机在刹停+停留期间会把滞后追平。
@@ -533,6 +542,9 @@ def main():
     p.add_argument("--reuse-droop", action="store_true", help="warmup 从已有曲线接着学")
     p.add_argument("--profile", default=None, help="round2 用哪个方法（默认读 round1 结果）")
     p.add_argument("--carry", default="", help="round2 的公共叠加项，JSON")
+    p.add_argument("--axis", default="joint",
+                   choices=("joint", "radial", "x"),
+                   help="joint=关节空间直驱（推荐）")
     p.add_argument("--rank-by", default="jitter",
                    choices=("jitter", "tit_err_max", "jit_dz", "dz_max"),
                    help="按哪个指标排名。调姿态保持时用 tit_err_max")

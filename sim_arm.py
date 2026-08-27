@@ -87,6 +87,21 @@ class SimArmSerial:
         with self._lock:
             self.sent.append(cmd)
         t = cmd.get("T")
+        if t == 102:
+            # 关节空间直驱：拿连杆正解算出对应的 xyz，再交给同一套一阶惯性跟随。
+            # 这样关节模式和笛卡尔模式共用同一个"被控对象"，两边的仿真结果可比。
+            qs = float(cmd.get("shoulder", 0.0))
+            qe = float(cmd.get("elbow", 1.57))
+            qw = float(cmd.get("wrist", 0.0))
+            qb = float(cmd.get("base", 0.0))
+            r = L1 * math.sin(qs) + L2 * math.sin(qs + qe)
+            z = Z_BASE + L1 * math.cos(qs) + L2 * math.cos(qs + qe)
+            with self._lock:
+                self.cmd["x"] = r * math.cos(qb)
+                self.cmd["y"] = r * math.sin(qb)
+                self.cmd["z"] = z
+                self.cmd["t"] = qs + qe + qw - math.pi / 2
+            return
         if t in (1041, 104):
             with self._lock:
                 for k in ("x", "y", "z", "t", "r", "g"):

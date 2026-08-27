@@ -142,6 +142,57 @@ class LinkModel:
         dr, dz = self.tool_offset(tit, tool)
         return r_tip - dr, z_tip - dz
 
+    # -------------------------------------------------- 腕心（关节空间用）
+
+    def wrist_center(self, qs, qe):
+        """腕心在竖直平面里的位置 -> (rw, zw)。
+
+        **这是关节空间水平前伸的规划参考点。** 它只依赖 L1/L2 和肩肘两个角，
+        完全不涉及 L3、不涉及工具、更不涉及固件报的 xyz。
+
+        为什么可以随便挑参考点：姿态恒定（`q_s+q_e+q_w` 不变）时，末端那一整
+        套刚体只是**平移**，法兰、工具尖、固件那个幻影夹爪尖走的位移完全一样。
+        所以挑一个最干净的来规划就行 —— 腕心就是最干净的那个，
+        它把"幻影夹爪尖跑到底座轴心附近"那类麻烦一次性去掉。
+        """
+        a1 = self.s1 * qs + self.c1
+        a2 = a1 + self.s2 * qe + self.c2
+        return (self.L1 * math.cos(a1) + self.L2 * math.cos(a2),
+                self.z_base + self.L1 * math.sin(a1) + self.L2 * math.sin(a2))
+
+    def ik_wrist_center(self, rw, zw, elbow_up=None):
+        """腕心逆解 -> (q_shoulder, q_elbow)。够不着返回 None。
+
+        标准两连杆逆解，没有第三节参与，所以不受末端姿态影响。
+        """
+        if elbow_up is None:
+            elbow_up = self.elbow_up
+        dz = zw - self.z_base
+        d2 = rw * rw + dz * dz
+        d = math.sqrt(d2)
+        if d > self.L1 + self.L2 or d < abs(self.L1 - self.L2) or d < 1e-9:
+            return None
+        cos_alpha = (d2 + self.L1 * self.L1 - self.L2 * self.L2) / (2.0 * d * self.L1)
+        alpha = math.acos(max(-1.0, min(1.0, cos_alpha)))
+        beta = math.atan2(dz, rw)
+        a1 = beta + alpha if elbow_up else beta - alpha
+        ex = rw - self.L1 * math.cos(a1)
+        ey = dz - self.L1 * math.sin(a1)
+        a2 = math.atan2(ey, ex)
+        return (a1 - self.c1) / self.s1, (a2 - a1 - self.c2) / self.s2
+
+    def joints_for_reach(self, rw, zw, sigma, elbow_up=None):
+        """关节空间水平前伸的核心映射。
+
+        给定腕心目标 (rw, zw) 和要保持的姿态 `sigma = q_s+q_e+q_w`，
+        唯一确定三个关节角。够不着返回 None。
+        """
+        sol = self.ik_wrist_center(rw, zw, elbow_up)
+        if sol is None:
+            return None
+        qs, qe = sol
+        return qs, qe, sigma - qs - qe
+
     def tit_of(self, a3):
         """第三节方向角 -> 反馈里的 tit（末端绝对倾角）。"""
         return (a3 - self.tit_beta) / self.tit_alpha
@@ -486,6 +537,67 @@ def suggest_start_pose(model, want_stroke, tool=NO_TOOL, bands=None,
     return out
 
 
+def max_reach_joint(model, qs0, qe0, qw0, bands, limit=600.0, tol=0.05,
+                    elbow_up=None):
+    """关节空间的可用行程：腕心沿水平线能往外走多远。
+
+    约束就两条 —— 姿态 `q_s+q_e+q_w` 恒定、腕心高度恒定。**没有任何笛卡尔判据**：
+    不查半径、不查 atan2 方向、不查偏离平面，因为那些都是拿固件那个幻影夹爪尖
+    的坐标算的，在"手臂折回来"的姿态下会误判（实测过：物理上完全能跑的姿态，
+    幻影点却落在底座轴心 0.8mm 处、方向差 180°）。
+
+    返回 (最大行程 mm, 卡住的原因)。
+    """
+    sigma = qs0 + qe0 + qw0
+    rw0, zw0 = model.wrist_center(qs0, qe0)
+
+    def feasible(s):
+        sol = model.joints_for_reach(rw0 + s, zw0, sigma, elbow_up)
+        if sol is None:
+            return False, "腕心够不着（两连杆已伸直）"
+        for name, q in zip(("shoulder", "elbow", "wrist"), sol):
+            lo, hi = bands[name]
+            if not (lo <= q <= hi):
+                return False, (f"{name} 出界（{math.degrees(q):.1f}°，可用 "
+                               f"{math.degrees(lo):.1f}°~{math.degrees(hi):.1f}°）")
+        return True, ""
+
+    ok0, why0 = feasible(0.0)
+    if not ok0:
+        return 0.0, f"起始姿态本身就不可行：{why0}"
+    ok_hi, why_hi = feasible(limit)
+    if ok_hi:
+        return limit, f"到搜索上限 {limit:.0f}mm 仍可行"
+    lo, hi, why = 0.0, limit, why_hi
+    while hi - lo > tol:
+        mid = 0.5 * (lo + hi)
+        ok, w = feasible(mid)
+        if ok:
+            lo = mid
+        else:
+            hi, why = mid, w
+    return lo, why
+
+
+def reach_report_joint(model, qs0, qe0, qw0, bands, frac=0.70, limit=600.0):
+    """关节空间版的行程报告。给 GUI / CLI 打印用。"""
+    s_max, why = max_reach_joint(model, qs0, qe0, qw0, bands, limit)
+    sigma = qs0 + qe0 + qw0
+    rw0, zw0 = model.wrist_center(qs0, qe0)
+    out = {"s_geom": s_max, "limiter": why, "frac": frac,
+           "s_target": s_max * frac, "rw0": rw0, "zw0": zw0,
+           "sigma_deg": math.degrees(sigma),
+           "tit0_deg": math.degrees(model.tit_of(
+               model.s1 * qs0 + model.s2 * qe0 + model.s3 * qw0
+               + model.c1 + model.c2 + model.c3)),
+           "model_rms": model.rms}
+    for tag, s in (("q0", 0.0), ("q_geom", s_max), ("q_target", s_max * frac)):
+        sol = model.joints_for_reach(rw0 + s, zw0, sigma)
+        out[tag + "_deg"] = ([round(math.degrees(v), 2) for v in sol]
+                             if sol else None)
+    return out
+
+
 def reach_report(model, r0, z0, tit0, bands, frac=0.70, limit=600.0):
     s_max, why = max_horizontal_reach(model, r0, z0, tit0, bands, limit)
     out = {
@@ -554,6 +666,38 @@ def check_start_pose(model, home, tit_note_deg=15.0, min_radius=80.0,
             f"但如果你以为末端是水平的，那是 wrist 摆错了 —— "
             f"tit = shoulder + elbow + wrist − 90°，wrist 要 {qw_level:+.1f}° "
             f"才让 tit=0")
+    return probs, notes
+
+
+def check_start_pose_joint(model, home, bands, min_stroke=20.0):
+    """关节模式的起始姿态校验。**不查任何笛卡尔量。**
+
+    笛卡尔那一套（`check_start_pose`）查的是"末端离底座轴心多远""atan2(y,x)
+    和 base 差多少"，而那些用的都是固件那个幻影夹爪尖的坐标。手臂折回来时
+    它会落到轴心附近甚至反侧，于是物理上完全能跑的姿态被否掉 —— 真机上
+    实测过：幻影点离轴心 0.7mm、方向差 180°，而那个姿态有 287mm 可用行程。
+
+    关节模式下这些问题根本不存在：base 是直接下发的关节角，没有逆解歧义；
+    前伸方向就是"腕心半径变大"，和 atan2 无关。所以只剩两条真问题：
+    关节角在不在可用区间里，以及还剩不剩得下行程。
+    """
+    j = home.joints
+    probs, notes = [], []
+    for name in ("shoulder", "elbow", "wrist"):
+        lo, hi = bands[name]
+        q = j[name]
+        if not (lo <= q <= hi):
+            probs.append(f"{name} 已经在可用区间外（{math.degrees(q):.1f}°，可用 "
+                         f"{math.degrees(lo):.1f}°~{math.degrees(hi):.1f}°）")
+    if not probs:
+        s_max, why = max_reach_joint(model, j["shoulder"], j["elbow"], j["wrist"],
+                                     bands)
+        if s_max < min_stroke:
+            probs.append(f"这个姿态只剩 {s_max:.1f}mm 可用行程"
+                         f"（要求 ≥{min_stroke:.0f}mm）：{why}")
+    sigma = j["shoulder"] + j["elbow"] + j["wrist"]
+    notes.append(f"姿态 Σ = q_s+q_e+q_w = {math.degrees(sigma):.2f}°"
+                 f"（tit = Σ−90° = {math.degrees(sigma) - 90:.2f}°），全程锁住不变")
     return probs, notes
 
 
