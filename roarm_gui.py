@@ -31,10 +31,15 @@ from serial.tools import list_ports
 
 from roarm_m3 import RoArmM3, Joint, JOINT_LIMITS_RAD, RoArmError
 from horizontal_reach import (HorizontalReach, ReachConfig, HomePose,
-                              GUARD_JOINTS, PHASE_READY, PRESETS)
+                              GUARD_JOINTS, PHASE_READY, PHASE_COLLIDE,
+                              PHASE_RETRACE, PRESETS)
 from trajectory import profile_choices, RUCKIG_AVAILABLE
 
 DEG = 180.0 / math.pi
+# 界面上凡是对应 ReachConfig 字段的默认值，都从这里取，不要手抄。
+# 手抄过一次：`windup_limit` 在 ReachConfig 改成 25 之后界面还是 12，
+# 结果一打开 GUI 就把抗饱和那个回归带回来了。test_gui_reach.py 现在会查这一条。
+_RC = ReachConfig()
 POLL_MS = 100          # 反馈轮询周期
 FOLLOW_MS = 60         # 滑块实时跟随的发送周期
 
@@ -189,6 +194,7 @@ class RoArmGUI(tk.Tk):
         self.reach_q = queue.Queue()
         self.reach_samples = deque(maxlen=3000)
         self._reach_dirty = False
+        self._reach_finalized = True    # 还没跑过，不需要收尾
 
         self._build_toolbar()
         # 日志先 pack 到底部，保证它不会被高的页签内容挤没
@@ -388,8 +394,16 @@ class RoArmGUI(tk.Tk):
             self._reach_draw()
             if self.reach is not None and self.reach.is_running():
                 self._reach_set_status(self.reach.phase)
+        # 收尾只看"控制线程结束了没有"，不能看相位：碰撞停止这个相位在判定那一刻
+        # （还在跑，接着要退回）和真正结束时都会出现，只看相位会提前放开按钮。
+        rc = self.reach
+        if rc is not None and not rc.is_running() and not self._reach_finalized:
+            self._reach_finalized = True
+            self._reach_set_status(rc.phase)
+            self.rc_start_btn.state(["!disabled"])
+            self._reach_show_stats()
         # 运行中放慢重绘：Tk 重绘占的是主线程，画太勤会把控制线程的 40ms 节拍挤歪
-        busy = self.reach is not None and self.reach.is_running()
+        busy = rc is not None and rc.is_running()
         self.after(300 if busy else 150, self._reach_chart_tick)
 
     def _follow_tick(self):
@@ -749,11 +763,12 @@ class RoArmGUI(tk.Tk):
         # ---- 算法版本预设 ----
         pv = ttk.LabelFrame(f, text="算法版本（选一个会自动把下面的参数配好）", padding=6)
         pv.pack(fill=tk.X, pady=(6, 0))
-        self.rc_preset = tk.StringVar(value="v3")
+        self.rc_preset = tk.StringVar(value="v4")
         row = ttk.Frame(pv)
         row.pack(fill=tk.X)
         for key, label in (("v1", "V1 闭环补偿"), ("v2", "V2 +滞后前馈"),
-                           ("v3", "V3 +两阶段探测"), ("custom", "自定义")):
+                           ("v3", "V3 +两阶段探测"), ("v4", "V4 中段不抖"),
+                           ("custom", "自定义")):
             ttk.Radiobutton(row, text=label, variable=self.rc_preset, value=key,
                             command=self._reach_apply_preset).pack(side=tk.LEFT, padx=(0, 12))
         self.rc_preset_lbl = ttk.Label(pv, text="", foreground="#555", wraplength=560,
@@ -789,7 +804,11 @@ class RoArmGUI(tk.Tk):
             ("加速度 mm/s²", "max_acc", 80.0, 5, 2000, 10),
             ("加加速度 mm/s³", "max_jerk", 400.0, 10, 20000, 50),
             ("控制频率 Hz", "rate_hz", 25.0, 5, 50, 1),
-            ("行程上限 mm", "max_travel", 300.0, 10, 600, 10),
+            # 反馈率 = 控制频率 / 这个数。别超过链路实测吞吐（本机 26~27Hz）。
+            # 所有调参数据都是在 25/2 = 12.5Hz 下跑的。
+            ("每几拍取一次反馈", "fb_divisor", 2, 1, 10, 1),
+            ("行程上限 mm（安全兜底）", "max_travel", 300.0, 10, 600, 10),
+            ("终点 mm（0=走到上限）", "stroke_mm", 0.0, 0, 600, 10),
             ("停留时间 s", "dwell_s", 2.0, 0, 120, 0.5),
             ("回位稳定 s", "settle_s", 3.0, 0, 20, 0.5),
         ):
@@ -799,6 +818,35 @@ class RoArmGUI(tk.Tk):
                         width=9).grid(row=row, column=1, sticky="w", padx=4)
             self.rc_vals[key] = v
             row += 1
+        # 终点按起始姿态用连杆模型算出来，不用人拍
+        au = ttk.Frame(mo)
+        au.grid(row=row, column=0, columnspan=4, sticky="w", pady=(3, 2))
+        self.rc_auto_stroke = tk.BooleanVar(value=True)
+        ttk.Checkbutton(au, text="终点自动算 = 几何可用行程 ×",
+                        variable=self.rc_auto_stroke).pack(side=tk.LEFT)
+        self.rc_stroke_frac = tk.DoubleVar(value=0.70)
+        ttk.Spinbox(au, from_=0.1, to=1.0, increment=0.05,
+                    textvariable=self.rc_stroke_frac, width=6).pack(side=tk.LEFT, padx=4)
+        ttk.Button(au, text="预览", width=6,
+                   command=self._reach_preview_stroke).pack(side=tk.LEFT, padx=4)
+        row += 1
+        # 挂载工具的偏置（法兰坐标系）。不进控制回路，只影响"杆尖在哪"和统计口径。
+        tl = ttk.Frame(mo)
+        tl.grid(row=row, column=0, columnspan=4, sticky="w", pady=(0, 2))
+        ttk.Label(tl, text="工具偏置  沿法兰轴").pack(side=tk.LEFT)
+        for key in ("tool_along", "tool_perp"):
+            v = tk.DoubleVar(value=0.0)
+            ttk.Spinbox(tl, from_=-600, to=600, increment=5, textvariable=v,
+                        width=7).pack(side=tk.LEFT, padx=3)
+            self.rc_vals[key] = v
+            if key == "tool_along":
+                ttk.Label(tl, text="  垂直法兰轴").pack(side=tk.LEFT)
+        ttk.Label(tl, text=" mm（装 90° 转接座时管子在'垂直法兰轴'方向）").pack(side=tk.LEFT)
+        row += 1
+        self.rc_stroke_lbl = ttk.Label(mo, text="", foreground="#0a58ca",
+                                       wraplength=340, justify="left", font=("", 8))
+        self.rc_stroke_lbl.grid(row=row, column=0, columnspan=4, sticky="w")
+        row += 1
         ttk.Label(mo, text="方向").grid(row=row, column=0, sticky="w")
         self.rc_axis = tk.StringVar(value="radial")
         ttk.Radiobutton(mo, text="沿底座朝向（base 角不变）", variable=self.rc_axis,
@@ -823,9 +871,12 @@ class RoArmGUI(tk.Tk):
         row = 0
         for label, key, default, lo, hi, step in (
             ("关节可用行程 %", "joint_limit_frac", 95.0, 30, 100, 1),
-            ("指令超前上限 mm", "windup_limit", 12.0, 2, 60, 1),
+            # 这两个是抗饱和的阈值，**必须明显大于正常跟踪滞后 v·τ**，
+            # 否则会一直触发、把实测噪声抄进指令（表现是前伸比回缩抖）。
+            # 默认值跟 ReachConfig 保持一致，别在这里另立一套。
+            ("指令超前上限 mm", "windup_limit", _RC.windup_limit, 2, 120, 1),
+            ("再允许滞后 s", "lag_allow_s", _RC.lag_allow_s, 0.0, 2.0, 0.05),
             ("连续超限拍数", "track_err_ticks", 5, 1, 50, 1),
-            ("负载阈值", "load_limit", 800, 50, 2000, 50),
             ("偏离平面容差 mm", "plane_tol", 60.0, 3, 200, 1),
             ("直线度公差 mm", "z_tol", 2.0, 0.2, 30, 0.2),
             ("硬保护 mm", "z_hard", 15.0, 3, 80, 1),
@@ -843,10 +894,6 @@ class RoArmGUI(tk.Tk):
         self.rc_zguard = tk.BooleanVar(value=True)
         ttk.Checkbutton(sa, text="超出硬保护就刹停（直线度公差只是质量指标，不掐运动）",
                         variable=self.rc_zguard).grid(row=row, column=0, columnspan=3, sticky="w")
-        row += 1
-        self.rc_load = tk.BooleanVar(value=True)
-        ttk.Checkbutton(sa, text="启用负载阈值",
-                        variable=self.rc_load).grid(row=row, column=0, columnspan=3, sticky="w")
         row += 1
         self.rc_preflight = tk.BooleanVar(value=True)
         ttk.Checkbutton(sa, text="开跑前做空指令自检",
@@ -891,11 +938,51 @@ class RoArmGUI(tk.Tk):
         self.rc_ff_auto = tk.BooleanVar(value=True)
         ttk.Checkbutton(ff, text="速度前馈（在线辨识伺服滞后 τ）",
                         variable=self.rc_ff_auto).pack(side=tk.LEFT)
-        ttk.Label(ff, text="  τ 初值 s").pack(side=tk.LEFT)
+        ttk.Label(ff, text="  τ s").pack(side=tk.LEFT)
         v = tk.DoubleVar(value=0.30)
         ttk.Spinbox(ff, from_=0.0, to=0.6, increment=0.02, textvariable=v,
                     width=7).pack(side=tk.LEFT, padx=4)
         self.rc_vals["lag_ff"] = v
+        ttk.Label(ff, foreground="#cc6600", font=("", 8),
+                  text="τ 会把速度纹波乘 τ 搬进位置指令；实测 τ=0 时抖动最小"
+                  ).pack(side=tk.LEFT, padx=(8, 0))
+
+        # 俯仰（姿态保持）单独一套。用户的核心要求是"前伸全程保持初始设定的
+        # 角度不变"，而实测瓶颈就是这个死区：0.30° -> 0.09° 让姿态误差降 33%。
+        # 到 0.352°（4 个编码器步）就是硬件地板了，再缩没用。
+        pt = ttk.Frame(cl)
+        pt.grid(row=4, column=0, columnspan=10, sticky="w", pady=(4, 0))
+        ttk.Label(pt, text="俯仰(姿态保持)：").pack(side=tk.LEFT)
+        for label, key, lo, hi, step in (
+            ("死区°", "pitch_deadband_deg", 0.0, 3.0, 0.03),
+            ("kp(0=同上)", "pitch_kp", 0.0, 2.0, 0.05),
+            ("ki(0=同上)", "pitch_ki", 0.0, 10.0, 0.2),
+            ("限幅°", "pitch_corr_limit_deg", 0.5, 30.0, 0.5),
+        ):
+            ttk.Label(pt, text="  " + label).pack(side=tk.LEFT)
+            v = tk.DoubleVar(value=0.0)
+            ttk.Spinbox(pt, from_=lo, to=hi, increment=step, textvariable=v,
+                        width=7).pack(side=tk.LEFT, padx=3)
+            self.rc_vals[key] = v
+        ttk.Label(pt, foreground="#666", font=("", 8),
+                  text=" 编码器一步 0.0879°").pack(side=tk.LEFT)
+
+        # v4 调出来的三个平顺化开关。斜率限幅和"只在新帧更新"实测都更差，
+        # 默认关掉，留在界面上是为了能复现那两个反例。
+        sm = ttk.Frame(cl)
+        sm.grid(row=5, column=0, columnspan=10, sticky="w", pady=(4, 0))
+        self.rc_pi_on_fresh = tk.BooleanVar(value=False)
+        ttk.Checkbutton(sm, text="闭环只在新反馈帧更新（实测更差）",
+                        variable=self.rc_pi_on_fresh).pack(side=tk.LEFT)
+        for label, key, default, lo, hi, step in (
+            ("斜率限幅 mm/拍（0=关，实测更差）", "corr_slew", 0.0, 0.0, 2.0, 0.05),
+            ("过此比例行程不再微调（0=关）", "corr_freeze_frac", 0.85, 0.0, 1.0, 0.05),
+        ):
+            ttk.Label(sm, text="  " + label).pack(side=tk.LEFT)
+            v = tk.DoubleVar(value=default)
+            ttk.Spinbox(sm, from_=lo, to=hi, increment=step, textvariable=v,
+                        width=6).pack(side=tk.LEFT, padx=4)
+            self.rc_vals[key] = v
 
         li = ttk.LabelFrame(f, text="⑤ 起步整定（把静摩擦释放的瞬态放在正式段之前消化掉）", padding=6)
         li.pack(fill=tk.X, pady=(0, 4))
@@ -921,6 +1008,22 @@ class RoArmGUI(tk.Tk):
         ttk.Checkbutton(tp, text="两阶段探测", variable=self.rc_probe).grid(row=0, column=0, sticky="w")
         ttk.Checkbutton(tp, text="下垂前馈", variable=self.rc_droop_ff).grid(row=0, column=1, sticky="w", padx=8)
         ttk.Checkbutton(tp, text="在线学习", variable=self.rc_droop_learn).grid(row=0, column=2, sticky="w", padx=8)
+        # 学到的 5mm 分箱表是锯齿状的（实测逐箱跳变最大 3.16mm），直接当前馈用
+        # 就是中段抖动的主要来源。这里选的是**应用侧**怎么降阶，存盘仍存原始曲线。
+        dg = ttk.Frame(tp)
+        dg.grid(row=0, column=3, columnspan=4, sticky="w", padx=(12, 0))
+        ttk.Label(dg, text="查表用").pack(side=tk.LEFT)
+        self.rc_droop_src = tk.StringVar(value="cmd")
+        ttk.Combobox(dg, textvariable=self.rc_droop_src, width=6, state="readonly",
+                     values=("cmd", "meas")).pack(side=tk.LEFT, padx=3)
+        ttk.Label(dg, text="曲线降阶").pack(side=tk.LEFT, padx=(6, 0))
+        self.rc_droop_fit = tk.StringVar(value="linear")
+        ttk.Combobox(dg, textvariable=self.rc_droop_fit, width=8, state="readonly",
+                     values=("linear", "const", "table")).pack(side=tk.LEFT, padx=3)
+        ttk.Label(tp, foreground="#666", font=("", 8), wraplength=560, justify="left",
+                  text="cmd/linear 是实测最优：指令 z 粗糙度 0.271 -> 0.065mm。"
+                       "table 是旧行为（原样插值），会把锯齿印到指令上，越跑越抖。"
+                  ).grid(row=2, column=0, columnspan=8, sticky="w", pady=(3, 0))
         for i, (label, key, default, lo, hi, step) in enumerate((
             ("探测速度 mm/s", "probe_vel", 60.0, 5, 300, 5),
             ("安全裕度", "probe_margin", 0.98, 0.5, 1.0, 0.01),
@@ -931,6 +1034,41 @@ class RoArmGUI(tk.Tk):
             ttk.Spinbox(tp, from_=lo, to=hi, increment=step, textvariable=v,
                         width=7).grid(row=1, column=i * 2 + 1, sticky="w", padx=(0, 12), pady=(4, 0))
             self.rc_vals[key] = v
+
+        # ---- 碰撞检测 ----
+        co = ttk.LabelFrame(f, text="⑦ 碰撞检测（负载超阈值 → 就地停 → 沿原路退回起点）",
+                            padding=6)
+        co.pack(fill=tk.X, pady=(0, 4))
+        self.rc_load = tk.BooleanVar(value=True)
+        ttk.Checkbutton(co, text="启用碰撞检测", variable=self.rc_load).grid(
+            row=0, column=0, sticky="w")
+        for i, (label, key, default, lo, hi, step) in enumerate((
+            ("负载阈值", "load_limit", 300, 50, 2000, 25),
+            ("连续新帧数", "collide_ticks", 2, 1, 20, 1),
+            ("回退 mm", "collide_backoff_mm", 3.0, 0.0, 30.0, 0.5),
+            ("停住保持 s", "collide_hold_s", 0.4, 0.0, 5.0, 0.1),
+            ("退回速度 mm/s", "retrace_vel", 30.0, 5, 150, 5),
+        )):
+            ttk.Label(co, text=label).grid(row=1, column=i * 2, sticky="e",
+                                          padx=(0, 2), pady=(4, 0))
+            v = tk.DoubleVar(value=default)
+            ttk.Spinbox(co, from_=lo, to=hi, increment=step, textvariable=v,
+                        width=7).grid(row=1, column=i * 2 + 1, sticky="w",
+                                      padx=(0, 10), pady=(4, 0))
+            self.rc_vals[key] = v
+        ttk.Label(co, foreground="#cc6600", font=("", 8), wraplength=620,
+                  justify="left",
+                  text="这台机器正常运动的负载峰值是 135（肘，前伸段），所以阈值 300 有 2.2 倍余量。"
+                       "两个盲区：① base 关节的负载字段恒为 0，底座回转方向的碰撞检测不到；"
+                       "② 只信 torswitch=1 的关节（拆掉的 roll/夹爪负载是垃圾值）。"
+                  ).grid(row=2, column=0, columnspan=12, sticky="w", pady=(4, 0))
+        ttk.Label(co, foreground="#666", font=("", 8), wraplength=620,
+                  justify="left",
+                  text="撞上之后不走「平滑刹停」（那是再往前走一段再停，撞上东西时最不该做）："
+                       "钉在末端**实测**位置往回「回退 mm」，保持一下，"
+                       "然后照来路面包屑开环退回起点，退回时闭环不参与。"
+                       "退回 2s 负载还压不下来会判定卡住并急停（原地保持扭矩，不松）。"
+                  ).grid(row=3, column=0, columnspan=12, sticky="w", pady=(1, 0))
 
         # ---- 控制 ----
         ct = ttk.Frame(f)
@@ -947,6 +1085,10 @@ class RoArmGUI(tk.Tk):
 
         self.rc_status = ttk.Label(f, text="状态：未开始", font=("", 10, "bold"))
         self.rc_status.pack(anchor="w")
+        self.rc_collide_lbl = ttk.Label(f, text="", foreground="#cc2222",
+                                        font=("", 9, "bold"), wraplength=640,
+                                        justify="left")
+        self.rc_collide_lbl.pack(anchor="w")
         self.rc_stats = ttk.Label(f, text="", font=("Consolas", 9), foreground="#555",
                                   justify="left")
         self.rc_stats.pack(anchor="w", pady=(2, 4))
@@ -958,6 +1100,10 @@ class RoArmGUI(tk.Tk):
         self.rc_canvas.pack(fill=tk.X)
         self.rc_canvas.bind("<Configure>", lambda e: self._reach_draw())
 
+        # 控件的**原始**默认值（套预设之前）。test_gui_reach.py 拿它跟
+        # ReachConfig 的默认值比，防止两边悄悄分叉 —— windup_limit 就这么
+        # 分叉过一次，害得一打开 GUI 就把抗饱和那个回归带回来。
+        self._rc_defaults = {k: v.get() for k, v in self.rc_vals.items()}
         self._reach_apply_preset()
         self.bind_all("<Escape>", lambda e: self._reach_estop())
 
@@ -973,15 +1119,86 @@ class RoArmGUI(tk.Tk):
         flags = {"lock_axes": self.rc_lock, "lock_base": self.rc_lock_base,
                  "lock_pitch": self.rc_lock_pitch, "lag_ff_auto": self.rc_ff_auto,
                  "probe_first": self.rc_probe, "use_z_guard": self.rc_zguard,
-                 "droop_ff": self.rc_droop_ff, "droop_learn": self.rc_droop_learn}
+                 "droop_ff": self.rc_droop_ff, "droop_learn": self.rc_droop_learn,
+                 "pi_on_fresh": self.rc_pi_on_fresh, "use_load_limit": self.rc_load}
+        strs = {"droop_src": self.rc_droop_src, "droop_fit": self.rc_droop_fit}
+        profs = {k: lb for lb, k in self._profile_map.items()}
         for k, v in p.items():
             if k.startswith("_"):
                 continue
             if k in flags:
                 flags[k].set(bool(v))
+            elif k in strs:
+                strs[k].set(str(v))
+            elif k == "profile":
+                if v in profs:
+                    self.rc_profile.set(profs[v])
             elif k in self.rc_vals:
                 self.rc_vals[k].set(v)
         self.rc_preset_lbl.config(text=f"{name.upper()}：{p['_desc']}")
+
+    def _reach_geom_stroke(self, frac):
+        """按记录的起始姿态算"保持末端水平还能伸多远"，返回 (终点mm, 说明)。
+
+        用的是 kinematics.py 标定出来的连杆模型（位置残差 RMS 0.0016mm）。
+        开跑前先拿模型正解核对一次固件报的 xyz —— 对不上就说明模型或反馈字段
+        有问题，这时候算出来的行程不能用，直接拒绝。
+        """
+        h = self.reach_home
+        if h is None:
+            return None, "还没有记录初始位置"
+        try:
+            import json
+            import kinematics as K
+        except Exception as exc:
+            return None, f"kinematics 不可用: {exc}"
+        try:
+            with open("data/link_model.json", encoding="utf-8") as fp:
+                model = K.LinkModel.from_dict(json.load(fp))
+        except Exception as exc:
+            return None, f"读不到 data/link_model.json（先跑 py kinematics.py）: {exc}"
+        j = h.joints
+        fx, fy, fz, _ = model.fk(j["base"], j["shoulder"], j["elbow"], j["wrist"])
+        err = math.dist((fx, fy, fz), (h.x, h.y, h.z))
+        if err > 2.0:
+            return None, (f"连杆模型和固件报的 xyz 差 {err:.1f}mm，行程算不准。"
+                          f"先跑 py kinematics.py 重新标定。")
+        probs, notes = K.check_start_pose(model, h)
+        if probs:
+            return None, "起始姿态不能用：\n" + "\n".join("· " + x for x in probs)
+        for x in notes:
+            self.log(f"[前伸] 提示：{x}", "sys")
+        frac_limit = self.rc_vals["joint_limit_frac"].get() / 100.0
+        bands = K.bands_from_limits(
+            {k: JOINT_LIMITS_RAD[Joint[k.upper()]]
+             for k in ("shoulder", "elbow", "wrist")}, frac_limit)
+        rep = K.reach_report(model, h.radius, h.z, h.tit, bands, frac)
+        msg = (f"正解自检 {err:.3f}mm   几何可用行程 {rep['s_geom']:.1f}mm"
+               f"（卡在: {rep['limiter']}）\n"
+               f"终点 = {frac * 100:.0f}% × {rep['s_geom']:.1f} = "
+               f"{rep['s_target']:.1f}mm   到位关节角 {rep['q_target_deg']}")
+        ta, tp = self.rc_vals["tool_along"].get(), self.rc_vals["tool_perp"].get()
+        if ta or tp:
+            tool = K.Tool(ta, tp)
+            dr, dz_t = model.tool_offset(h.tit, tool)
+            lev = K.tilt_lever_z(model, h.tit, tool)
+            msg += (f"\n杆尖 (r={h.radius + dr:.0f}, z={h.z + dz_t:.0f}) -> "
+                    f"(r={h.radius + dr + rep['s_target']:.0f}, "
+                    f"z={h.z + dz_t:.0f})    姿态恒定，杆尖位移 = 法兰位移"
+                    f"\n姿态抖动的水平力臂 {lev:.0f}mm："
+                    f"俯仰抖 0.01° -> 杆尖高度抖 {lev * math.radians(0.01):.3f}mm")
+        return rep["s_target"], msg
+
+    def _reach_preview_stroke(self):
+        stroke, msg = self._reach_geom_stroke(self.rc_stroke_frac.get())
+        if stroke is None:
+            self.rc_stroke_lbl.config(text="⚠ " + msg, foreground="#cc2222")
+            self.log(f"[前伸] 终点算不出来：{msg}", "err")
+            return
+        self.rc_stroke_lbl.config(text=msg, foreground="#0a58ca")
+        self.rc_vals["stroke_mm"].set(round(stroke, 1))
+        cap = max(self.rc_vals["max_travel"].get(), stroke * 1.12)
+        self.rc_vals["max_travel"].set(round(cap, 0))
 
     def _reach_axis_hint(self):
         """base 角不为 0 时，提醒"沿世界 X 轴"会把 base 转过去。"""
@@ -1023,7 +1240,8 @@ class RoArmGUI(tk.Tk):
         return ReachConfig(
             axis_mode=self.rc_axis.get(),
             profile=self._profile_map[self.rc_profile.get()],
-            rate_hz=v["rate_hz"], max_vel=v["max_vel"], max_acc=v["max_acc"],
+            rate_hz=v["rate_hz"], fb_divisor=max(1, int(v["fb_divisor"])),
+            max_vel=v["max_vel"], max_acc=v["max_acc"],
             max_jerk=v["max_jerk"], max_travel=v["max_travel"],
             joint_limit_frac=v["joint_limit_frac"] / 100.0,
             lookahead_brake=self.rc_lookahead.get(),
@@ -1031,12 +1249,16 @@ class RoArmGUI(tk.Tk):
             track_err_ticks=int(v["track_err_ticks"]),
             plane_tol=v["plane_tol"], load_limit=int(v["load_limit"]),
             use_load_limit=self.rc_load.get(),
+            collide_ticks=max(1, int(v["collide_ticks"])),
+            collide_backoff_mm=v["collide_backoff_mm"],
+            collide_hold_s=v["collide_hold_s"], retrace_vel=v["retrace_vel"],
             ema_alpha=v["ema_alpha"], lock_axes=self.rc_lock.get(),
             lock_base=self.rc_lock_base.get(),
             lock_pitch=self.rc_lock_pitch.get(), drive_closed_loop=self.rc_drive_cl.get(),
             kp=v["kp"], ki=v["ki"], deadband_mm=v["deadband_mm"],
             corr_limit=v["corr_limit"],
             anti_windup=self.rc_windup.get(), windup_limit=v["windup_limit"],
+            lag_allow_s=v["lag_allow_s"],
             pitch_source=self.rc_pitch.get(), preflight=self.rc_preflight.get(),
             dwell_s=v["dwell_s"], return_home=self.rc_return.get(),
             settle_s=v["settle_s"],
@@ -1047,6 +1269,14 @@ class RoArmGUI(tk.Tk):
             droop_learn=self.rc_droop_learn.get(), cycles=max(1, int(v["cycles"])),
             leadin_mm=v["leadin_mm"], leadin_vel=v["leadin_vel"],
             leadin_settle_s=v["leadin_settle_s"],
+            stroke_mm=v["stroke_mm"],
+            droop_src=self.rc_droop_src.get(), droop_fit=self.rc_droop_fit.get(),
+            pi_on_fresh=self.rc_pi_on_fresh.get(), corr_slew=v["corr_slew"],
+            corr_freeze_frac=v["corr_freeze_frac"],
+            tool_along=v["tool_along"], tool_perp=v["tool_perp"],
+            pitch_kp=v["pitch_kp"], pitch_ki=v["pitch_ki"],
+            pitch_deadband_deg=v["pitch_deadband_deg"],
+            pitch_corr_limit_deg=v["pitch_corr_limit_deg"],
         )
 
     def _reach_start(self):
@@ -1061,6 +1291,17 @@ class RoArmGUI(tk.Tk):
                                    "请先把机械臂调水平，然后点“记录当前为水平初始位置”。")
             return
         limits = {n: JOINT_LIMITS_RAD[Joint[n.upper()]] for n in GUARD_JOINTS}
+        if self.rc_auto_stroke.get():
+            stroke, msg = self._reach_geom_stroke(self.rc_stroke_frac.get())
+            if stroke is None:
+                self.rc_stroke_lbl.config(text="⚠ " + msg, foreground="#cc2222")
+                messagebox.showerror("终点算不出来", msg)
+                return
+            self.rc_stroke_lbl.config(text=msg, foreground="#0a58ca")
+            self.rc_vals["stroke_mm"].set(round(stroke, 1))
+            self.rc_vals["max_travel"].set(
+                round(max(self.rc_vals["max_travel"].get(), stroke * 1.12), 0))
+            self.log(f"[前伸] 终点按起始姿态算出来 {stroke:.1f}mm", "sys")
         cfg = self._reach_config()
         self.reach_samples.clear()
         self.reach = HorizontalReach(
@@ -1071,6 +1312,8 @@ class RoArmGUI(tk.Tk):
         )
         self.reach.start()
         self.rc_start_btn.state(["disabled"])
+        self._reach_finalized = False
+        self.rc_collide_lbl.config(text="")
         self.log(f"水平前伸启动：{cfg.profile}", "sys")
 
     def _reach_stop(self):
@@ -1120,11 +1363,21 @@ class RoArmGUI(tk.Tk):
                 txt += f"   最远前伸 {rc.reached:.1f} mm"
             if rc.stop_reason:
                 txt += f"   |  {rc.stop_reason}"
-        color = {"已急停": "#cc2222", "完成": "#227722"}.get(phase, "#0a58ca")
+        color = {"已急停": "#cc2222", PHASE_COLLIDE: "#cc2222",
+                 PHASE_RETRACE: "#cc6600", "完成": "#227722"}.get(phase, "#0a58ca")
         self.rc_status.config(text=txt, foreground=color)
-        if phase in ("完成", "已急停"):
-            self.rc_start_btn.state(["!disabled"])
-            self._reach_show_stats()
+        # 撞了要显眼，而且要说清"停在哪、退到哪"
+        if rc is not None and rc.collision:
+            c = rc.collision
+            extra = (f"⚠ 碰撞：{c['joint']} 负载 {c['load']:.0f} > 阈值 {c['limit']}"
+                     f"（{c['phase']} 阶段，行程 {c['s_meas']:.1f}mm，t={c['t']:.2f}s）"
+                     f"　→ 就地停在 {c['s_hold']:.1f}mm，来路 {len(rc.trail)} 个记录点")
+            if phase == PHASE_COLLIDE and not rc.is_running():
+                extra += f"，已沿原路退回（最终 {rc.samples[-1]['s_meas']:.2f}mm）"
+            self.rc_collide_lbl.config(text=extra)
+        elif not (rc is not None and rc.is_running()):
+            self.rc_collide_lbl.config(text="")
+        # 收尾（放开按钮、出统计）统一由 _reach_chart_tick 按"线程结束"来做
 
     def _reach_show_stats(self):
         if self.reach is None or not self.reach.samples:
@@ -1151,7 +1404,72 @@ class RoArmGUI(tk.Tk):
                 lines.append(f"第{c}轮 最大|dz| {max(abs(v) for v in dzs):.2f}mm  "
                              f"超差 {100 * bad / len(dzs):.1f}%  抖动RMS {rms:.3f}mm")
             txt += f"\n【直线度 公差±{cfg_tol:.1f}mm】" + "   ".join(lines)
+        txt += self._reach_core_stats()
         self.rc_stats.config(text=txt)
+
+    def _reach_core_stats(self):
+        """正式的中段指标（metrics.py）。上面那几行是快速回归用的粗指标。
+
+        这一组才是调参时该看的：只用新反馈帧、从原始反馈重算、0.5~3Hz 带通、
+        只统计中段（起步整定段和靠近极限那一截都不算）。填了工具偏置还会
+        多报一组**杆尖**的 —— 挂了杆之后法兰那组会系统性低估。
+        """
+        rc, h = self.reach, self.reach_home
+        if rc is None or h is None or not rc.samples:
+            return ""
+        try:
+            import json
+            import kinematics as K
+            import metrics as M
+        except Exception as exc:
+            return f"\n（中段指标算不出来：{exc}）"
+        model = tool = None
+        ta, tp = self.rc_vals["tool_along"].get(), self.rc_vals["tool_perp"].get()
+        if ta or tp:
+            try:
+                with open("data/link_model.json", encoding="utf-8") as fp:
+                    model = K.LinkModel.from_dict(json.load(fp))
+                tool = K.Tool(ta, tp)
+            except Exception:
+                model = tool = None
+        cyc = rc.samples[-1].get("cycle", 1)
+        try:
+            r = M.analyse(rc.samples, h.z, h.theta, cycle=cyc,
+                          model=model, tool=tool, tit0=h.t)
+        except Exception as exc:
+            return f"\n（中段指标算不出来：{exc}）"
+        if not r.get("ok"):
+            return f"\n【中段指标】不可用：{r.get('why', '?')}"
+        out = (f"\n【中段抖动 第{cyc}轮】总 {r['jitter']:.3f}mm "
+               f"(dz {r['jit_dz']:.3f} / 侧向 {r['jit_lat']:.3f} / 行程 {r['jit_s']:.3f})"
+               f"   指令z粗糙 {r['jit_cmd_z']:.3f}   指令s粗糙 {r['jit_cmd_s']:.3f}"
+               f"\n    窗口 {r['s_lo']:.0f}~{r['s_hi']:.0f}mm ({r['n_core']} 新帧)"
+               f"   中段|dz|max {r['dz_core']['max_abs']:.2f}mm"
+               f"   尾段(靠近极限)|dz|max {r['dz_tail']['max_abs']:.2f}mm")
+        if "tit_err_core" in r:
+            out += (f"\n【姿态保持】离设定角最远 {r['tit_err_core']['max_abs']:.3f}°"
+                    f"（{r['tit_err_core']['max_abs'] / 0.0879:.1f} 个编码器步）"
+                    f"   峰峰 {r['tit_err_core']['pp']:.3f}°"
+                    f"   带通抖动 {r['jit_tit_deg']:.4f}°"
+                    f"   ← 这台机器的地板是 4 步 = 0.352°")
+        if "jit_tip" in r:
+            out += (f"\n【杆尖】总抖动 {r['jit_tip']:.3f}mm "
+                    f"(高度 {r['jit_tip_dz']:.3f}，是法兰的 "
+                    f"{r['tip_over_flange']:.2f} 倍)"
+                    f"   中段|dz|max {r['dz_tip_core']['max_abs']:.2f}mm"
+                    f"   ← 挂了杆看这一组，法兰那组会低估")
+        # 抗饱和触发计数：正常应该几乎不涨。一直涨说明阈值定低了、
+        # 实测噪声被抄进了指令 —— 表现就是前伸明显比回缩抖。
+        ext = [x for x in rc.samples
+               if x["phase"] == "前伸" and x.get("cycle", 1) == cyc]
+        if ext and "resync_ticks" in ext[0]:
+            n_rs = ext[-1]["resync_ticks"] - ext[0]["resync_ticks"]
+            frac = 100.0 * n_rs / max(1, len(ext))
+            warn = ("   ⚠ 触发太频繁：把「指令超前上限」或「再允许滞后」调大，"
+                    "否则实测噪声会被抄进指令，前伸会比回缩抖"
+                    if frac > 10 else "   ✓ 正常")
+            out += f"\n【抗饱和】前伸段触发 {n_rs}/{len(ext)} 拍 ({frac:.0f}%){warn}"
+        return out
 
     def _reach_draw(self):
         c = self.rc_canvas
