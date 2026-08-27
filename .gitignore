@@ -10,3 +10,11 @@ firmware_patch/backup/
 # 跑测的临时输出
 *.tmp
 run_*.tmp.csv
+
+# 调参台的中间产物：每趟一个 CSV，几十 MB，不入库。
+# 但 tune/results.jsonl（每趟的配置 + 指标）和 tune/grid_*.json（扫参定义）
+# 要入库 —— 它们是那些结论的出处，`py autotune.py --stage report` 能重放。
+tune/csv/
+tune/*.log
+tune/*.out
+tune/results_sim.jsonl
