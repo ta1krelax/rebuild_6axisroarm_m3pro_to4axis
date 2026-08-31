@@ -1,0 +1,6 @@
+[
+ ["scurve",    {"profile":"scurve",   "max_acc":100.0, "max_jerk":400.0}],
+ ["ruckig",    {"profile":"ruckig",   "max_acc":100.0, "max_jerk":400.0}],
+ ["quintic",   {"profile":"quintic",  "max_acc":100.0, "max_jerk":0.0}],
+ ["trapezoid", {"profile":"trapezoid","max_acc":100.0, "max_jerk":0.0}]
+]

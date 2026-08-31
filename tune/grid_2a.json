@@ -1,0 +1,18 @@
+[
+ ["A0_基准",          {}],
+ ["A1_前馈按指令",     {"droop_src":"cmd"}],
+ ["A2_前馈拟合直线",   {"droop_src":"cmd","droop_fit":"linear"}],
+ ["A3_前馈拟合常数",   {"droop_src":"cmd","droop_fit":"const"}],
+ ["A4_前馈表平滑7",    {"droop_src":"cmd","droop_smooth":7}],
+ ["B1_只在新帧更新",   {"pi_on_fresh":true}],
+ ["B2_斜率限幅0.20",  {"corr_slew":0.20}],
+ ["B3_死区1.2",       {"deadband_mm":1.2}],
+ ["B4_ki减半",        {"ki":0.8}],
+ ["B5_EMA0.20",       {"ema_alpha":0.20}],
+ ["E1_固定tau0.31",   {"lag_ff_auto":false,"lag_ff":0.31}],
+ ["E2_无速度前馈",     {"lag_ff_auto":false,"lag_ff":0.0}],
+ ["D1_加速度60",       {"max_acc":60.0}],
+ ["D2_jerk200",       {"max_jerk":200.0}],
+ ["D3_jerk800",       {"max_jerk":800.0}],
+ ["C1_过85%冻结",     {"corr_freeze_frac":0.85}]
+]

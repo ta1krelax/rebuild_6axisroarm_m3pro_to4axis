@@ -1,0 +1,8 @@
+[
+ ["P0_基准死区0.30", {}],
+ ["P1_死区0.18(2步)", {"pitch_deadband_deg":0.18}],
+ ["P2_死区0.09(1步)", {"pitch_deadband_deg":0.09}],
+ ["P3_死区0(无)",     {"pitch_deadband_deg":0.0}],
+ ["P4_死区0.18+ki加倍",{"pitch_deadband_deg":0.18,"pitch_ki":3.2}],
+ ["P5_死区0.18+kp0.5", {"pitch_deadband_deg":0.18,"pitch_kp":0.5}]
+]
