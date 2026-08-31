@@ -18,3 +18,11 @@ tune/csv/
 tune/*.log
 tune/*.out
 tune/results_sim.jsonl
+
+# 打包产物
+build/
+dist/
+*.spec
+
+# 延时摄影的输出（照片，几十 MB，不入库）
+data/timelapse/
