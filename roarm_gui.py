@@ -768,6 +768,7 @@ class RoArmGUI(tk.Tk):
         row.pack(fill=tk.X)
         for key, label in (("v1", "V1 闭环补偿"), ("v2", "V2 +滞后前馈"),
                            ("v3", "V3 +两阶段探测"), ("v4", "V4 中段不抖"),
+                           ("v5", "V5 现场手调"), ("v6", "V6 长杆/玻璃管"),
                            ("custom", "自定义")):
             ttk.Radiobutton(row, text=label, variable=self.rc_preset, value=key,
                             command=self._reach_apply_preset).pack(side=tk.LEFT, padx=(0, 12))
@@ -941,6 +942,10 @@ class RoArmGUI(tk.Tk):
             ("kp(0=同上)", "pitch_kp", 0.0, 2.0, 0.05),
             ("ki(0=同上)", "pitch_ki", 0.0, 10.0, 0.2),
             ("限幅°", "pitch_corr_limit_deg", 0.5, 30.0, 0.5),
+            # 前馈：把"随行程线性增长"的那一份开环补掉，闭环只修残差。
+            # 下垂是斜坡型扰动，PI 追斜坡必然留残差、残差在死区外面 ->
+            # 积分每拍都在动 = 抖。前馈补掉斜坡，误差落进死区、积分停住。
+            ("前馈°/100mm", "pitch_ff_deg_per_100mm", -5.0, 5.0, 0.05),
         ):
             ttk.Label(pt, text="  " + label).pack(side=tk.LEFT)
             v = tk.DoubleVar(value=0.0)
@@ -1099,11 +1104,16 @@ class RoArmGUI(tk.Tk):
             self.rc_preset_lbl.config(text="自定义：下面的参数按你自己设的来。")
             return
         p = PRESETS[name]
+        # 预设里可能出现的每一个布尔字段都要在这里登记，漏一个不会报错，
+        # 只会让那一项静默地按界面上的旧值跑。test_gui_reach.py 第 2 节查这个。
         flags = {"lock_axes": self.rc_lock,
                  "lock_pitch": self.rc_lock_pitch, "lag_ff_auto": self.rc_ff_auto,
                  "probe_first": self.rc_probe, "use_z_guard": self.rc_zguard,
                  "droop_ff": self.rc_droop_ff, "droop_learn": self.rc_droop_learn,
-                 "pi_on_fresh": self.rc_pi_on_fresh, "use_load_limit": self.rc_load}
+                 "pi_on_fresh": self.rc_pi_on_fresh, "use_load_limit": self.rc_load,
+                 "drive_closed_loop": self.rc_drive_cl, "anti_windup": self.rc_windup,
+                 "lookahead_brake": self.rc_lookahead, "preflight": self.rc_preflight,
+                 "return_home": self.rc_return}
         strs = {"droop_src": self.rc_droop_src, "droop_fit": self.rc_droop_fit}
         profs = {k: lb for lb, k in self._profile_map.items()}
         for k, v in p.items():

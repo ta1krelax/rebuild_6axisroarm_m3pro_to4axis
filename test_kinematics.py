@@ -165,6 +165,79 @@ def test_start_pose_guard(m):
     ok(not p3, "调参实际用的起点放行")
 
 
+def test_pose_invariant(m):
+    head("3c) 姿态在整条行程上恒定 —— 这是「末端不翘」的数学保证")
+    # 用户实测的起始姿态（截图里那一组）
+    qs, qe, qw = (math.radians(x) for x in (-35.3, 149.7, 65.7))
+    sigma0 = qs + qe + qw
+    rw0, zw0 = m.wrist_center(qs, qe)
+    a3_0 = m.angles(qs, qe, qw)[2]
+    tit0 = m.tit_of(a3_0)
+
+    worst_sig = worst_a3 = worst_zw = 0.0
+    for i in range(0, 211, 5):                      # 0~210mm，实际终点 209.8
+        sol = m.joints_for_reach(rw0 + i, zw0, sigma0)
+        if sol is None:
+            ok(False, f"s={i}mm 逆解无解")
+            break
+        s2, e2, w2 = sol
+        worst_sig = max(worst_sig, abs((s2 + e2 + w2) - sigma0))
+        worst_a3 = max(worst_a3, abs(m.angles(s2, e2, w2)[2] - a3_0))
+        rw, zw = m.wrist_center(s2, e2)
+        worst_zw = max(worst_zw, abs(zw - zw0), abs(rw - (rw0 + i)))
+    ok(worst_sig < 1e-12, "整条行程上 Σ=qs+qe+qw 恒定",
+       f"最大偏差 {math.degrees(worst_sig):.2e}°")
+    ok(worst_a3 < 1e-12, "整条行程上末端方向角 a3 恒定（= 杆子不翘）",
+       f"最大偏差 {math.degrees(worst_a3):.2e}°")
+    ok(worst_zw < 1e-9, "腕心严格走水平线", f"最大偏差 {worst_zw:.2e}mm")
+
+    # 这台机器标定出来 s1=s2=s3=-1，所以"三轴和恒定"才等价于"姿态恒定"。
+    # 万一以后换机器标出不同的符号，下面这条会先炸，提醒去改控制器的不变量。
+    ok(m.s1 == m.s2 == m.s3,
+       "三个关节的符号一致（Σ 恒定 <=> 姿态恒定 的前提）",
+       f"s1={m.s1} s2={m.s2} s3={m.s3}")
+    # tit 是 a3 的一一映射，所以 a3 恒定就等于固件报的 tit 恒定
+    ok(abs(m.tit_of(a3_0) - tit0) < 1e-12, "tit 由 a3 唯一确定")
+
+
+def test_pitch_limit_presets():
+    head("3d) 姿态修正限幅：空载档和长杆档")
+    from horizontal_reach import PRESETS, ReachConfig, apply_preset
+    from dataclasses import fields
+    c5 = apply_preset(ReachConfig(), "v5")
+    c6 = apply_preset(ReachConfig(), "v6")
+    diff = [f.name for f in fields(ReachConfig)
+            if getattr(c5, f.name) != getattr(c6, f.name)]
+    ok(sorted(diff) == ["pitch_corr_limit_deg", "pitch_deadband_deg"],
+       "v6 和 v5 只差姿态那两项（限幅治上翘、死区治抖）", diff)
+    ok(c6.pitch_corr_limit_deg > c5.pitch_corr_limit_deg,
+       "长杆档的限幅更大（补得上）",
+       f"{c5.pitch_corr_limit_deg}° -> {c6.pitch_corr_limit_deg}°")
+    ok(c6.pitch_deadband_deg > c5.pitch_deadband_deg,
+       "长杆档的死区更大（限幅放开后不再饱和，死区是唯一有效的静音旋钮）",
+       f"{c5.pitch_deadband_deg}° -> {c6.pitch_deadband_deg}°")
+    # 那三条实测更差的（低通/斜率限幅/降增益）默认必须是关着的
+    ok(c6.pitch_ema == 0.0 and c6.pitch_slew_deg == 0.0,
+       "低通和斜率限幅默认关（给环加滞后，实测更抖）",
+       f"ema={c6.pitch_ema} slew={c6.pitch_slew_deg}")
+    ok(c6.pitch_kp == c5.pitch_kp and c6.pitch_ki == c5.pitch_ki,
+       "比例/积分沿用 V5（降增益反而更抖：收不进死区就一直在走）")
+    ok(ReachConfig().pitch_ff_deg_per_100mm == 0.0,
+       "俯仰前馈默认关（系数跟工具走，要标一次）")
+    ok(ReachConfig().freeze_pitch is False,
+       "默认不冻结姿态修正（冻结只作用于高度那一路）")
+    # 实测：空载 30mm/s / 200mm 就要 0.5~0.9°，1° 的限幅挂工具必然补不满
+    import csv
+    import os
+    p = "data/run_joint_only.csv"
+    if os.path.exists(p):
+        rows = [r for r in csv.DictReader(open(p, encoding="utf-8"))
+                if r["phase"] == "前伸"]
+        need = max(abs(math.degrees(float(r.get("corr_t", 0) or 0))) for r in rows)
+        ok(need > 0.4, "实测空载就需要 0.4° 以上的姿态修正（所以 1° 余量很小）",
+           f"实测最大 {need:.2f}°")
+
+
 def test_bandpass():
     head("4) 抖动指标：该为零的必须为零")
     n = 200
@@ -232,6 +305,8 @@ def main():
     test_ik_roundtrip(m)
     test_reach_monotone(m)
     test_start_pose_guard(m)
+    test_pose_invariant(m)
+    test_pitch_limit_presets()
     test_bandpass()
     test_core_window()
     test_real_csv_metrics()

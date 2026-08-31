@@ -402,6 +402,35 @@ for key in ("trapezoid", "scurve", "quintic", "ruckig"):
     check(f"{key} 完整跑通", ok, f"{r.phase}, 行程 {r.reached:.1f}mm")
     a.close()
 
+# ---------------------------------------------------------------- 冻结区间
+print()
+print("=" * 70)
+print("  末端那一段：高度修正钉住，姿态修正必须还在跟")
+print("=" * 70)
+# 为什么要钉这一条：corr_freeze_frac 是"靠近极限不再微调"，那条要求是冲**高度**
+# 抖动去的。姿态误差恰恰在行程末端最大（力臂最长），跟着一起冻掉的话残差会一直
+# 挂到停留结束 —— 挂长杆时会被杆长放大成肉眼可见的翘。
+# 死区设 0，让仿真的编码器噪声足够让 PI 输出变化，"有没有在更新"才分得出来。
+for freeze_pitch, want_live in ((False, True), (True, False)):
+    a = connect()
+    c = ReachConfig(profile="scurve", max_vel=60, max_acc=120, max_travel=200,
+                    stroke_mm=80, dwell_s=0.3, settle_s=0.2, rate_hz=25,
+                    leadin_mm=0.0, preflight=False, droop_ff=False,
+                    corr_freeze_frac=0.5, deadband_mm=0.0,
+                    pitch_deadband_deg=0.0, freeze_pitch=freeze_pitch)
+    r, _, _, _ = run_reach(a, c, timeout=90)
+    rows = [x for x in r.samples if x["phase"] == "前伸" and x["frozen"]]
+    nz = len({round(x["corr_z"], 9) for x in rows})
+    nt = len({round(x["corr_t"], 12) for x in rows})
+    check(f"freeze_pitch={freeze_pitch}: 冻结区间确实有拍", len(rows) > 5, len(rows))
+    check(f"freeze_pitch={freeze_pitch}: 高度修正被钉住", nz == 1, f"{nz} 个取值")
+    check(f"freeze_pitch={freeze_pitch}: 姿态修正"
+          + ("还在跟" if want_live else "也被钉住"),
+          (nt > 1) == want_live, f"{nt} 个取值")
+    check(f"freeze_pitch={freeze_pitch}: 采样里记了限幅饱和位",
+          "pitch_sat" in rows[0] if rows else False)
+    a.close()
+
 for a in (arm, arm2, arm3):
     a.close()
 

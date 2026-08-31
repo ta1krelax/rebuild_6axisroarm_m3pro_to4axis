@@ -197,6 +197,13 @@ class ReachConfig:
     # 用户明确说"靠近极限的范围内允许抖动，而且不需要微调"。走过本趟行程的
     # 这个比例之后就冻结修正量，不再追着噪声动。0 = 不冻结。
     corr_freeze_frac: float = 0.0
+    # **冻结只作用于 z（高度）那一路，姿态默认不冻。**
+    # 那条"不微调"的要求针对的是高度抖动；姿态是用户的核心要求，而且
+    # 姿态误差恰好在行程末端最大（负载力臂最长）—— 实测 run_joint_only：
+    # 冻结生效那一刻 sigma_err 0.05° -> 0.30°，冻结之后就再也没修回来，
+    # 刹停和停留期间一直挂着那个偏差。挂长杆/玻璃管时这个偏差会被杆长放大。
+    # 想复现老行为把它设成 True。
+    freeze_pitch: bool = False
     # ---- 俯仰（姿态保持）单独一套参数 ----
     # 用户的核心要求是"前伸全程保持初始设定的角度不变"。原来这一路的死区和限幅
     # 是**硬编码**的（0.3° / 0.15rad），而且 kp/ki 跟 z 那一路共用，调不了。
@@ -211,10 +218,36 @@ class ReachConfig:
     # 死区 0.4mm（≈0.85 个末端步长）比 1.2mm（≈2.5 步）**更抖**，
     # 因为指令在半步上游走会让舵机在两个整数位置之间来回跳。
     # 编码器一步 = 0.0879°，所以 2 步 ≈ 0.18° 大概是甜点，待实测。
+    # 姿态修正的限幅是个**限制器**：真需要的补偿超过它就补不满，剩下的误差
+    # 直接留在末端姿态上，而且是静悄悄的。挂了工具（长杆/玻璃管）之后需要的
+    # 补偿会明显变大 —— 实测空载 30mm/s 就要 0.5~0.9°，挂管更多。
+    # 控制器会统计"贴着限幅"的拍数，收尾时超过 10% 就报警告。
     pitch_kp: float = 0.0            # 0 = 跟 kp 相同
     pitch_ki: float = 0.0            # 0 = 跟 ki 相同
     pitch_deadband_deg: float = 0.3  # = 3.4 个编码器步
     pitch_corr_limit_deg: float = 8.6
+    # 姿态这一路自己的低通（0 = 沿用 ema_alpha）。
+    # 喂给 PI 的是三个关节角之和，量化噪声是单个关节的三倍（一步 0.0879°，
+    # 加起来能到 0.15°）。限幅一放开，这条环就从"常年饱和"变成"真在跟"，
+    # 噪声顺着环进指令、再被杆长放大 —— 所以它需要比高度那一路更重的低通。
+    pitch_ema: float = 0.0
+    # 姿态修正每拍最多动多少度（0 = 不限）。
+    # **实测这条是反效果**：环里已经有积分，再加斜率限幅就是加滞后，
+    # 结果是欠阻尼 + 过冲（仿真里指令抖动反而涨了 4 倍）。留着只为可复现那个反例。
+    pitch_slew_deg: float = 0.0
+    # 姿态前馈：每 100mm 行程开环补多少度（0 = 不用）。
+    #
+    # 末端下垂是**斜坡型**扰动（力臂随行程变长），而带积分的 PI 追斜坡必然留
+    # 残差，残差在死区外面，积分就每拍都在动 —— 这正是"放开限幅之后开始抖"的
+    # 根源。前馈把这条斜坡开环补掉，闭环只修残差、误差落进死区、积分停住，
+    # 于是又准又静。前馈用的是**指令行程**，光滑、不带量化噪声。
+    #
+    # **符号跟着 corr_t**：这台机器上重力把姿态压低，需要的补偿是**负的**，
+    # 所以前馈也填负数（填正号会和闭环对着干，实测姿态误差反而更大）。
+    # 标定：按默认档跑一趟，看 corr_t 在满行程处收敛到多少度，除以行程/100mm。
+    # 例：210mm 处收敛到 −1.8° -> 填 −0.86。填完再跑，corr_t 应该基本贴着 0。
+    # 换工具（换管子/加配重）要重标；空载填 0 就行。
+    pitch_ff_deg_per_100mm: float = 0.0
     # ---- 挂载工具（夹具 + 长杆之类）----
     # 偏置写在法兰坐标系里：along 沿第三节方向，perp 垂直于它。
     # **这两个数不进控制回路。** 固件的 T:1041 要的是法兰坐标，而姿态恒定时
@@ -346,6 +379,127 @@ PRESETS = {
         "leadin_mm": 25.0, "leadin_vel": 15.0, "leadin_settle_s": 3.0,
         "settle_s": 3.0, "dwell_s": 0.5, "cycles": 1,
     },
+    # v5 = 真机上手调出来的那一套，**原样封装**，不是又一层算法。
+    # 算法通路和 v4 完全一样（关节空间直驱、终点按几何算、速度前馈基本关掉），
+    # 差别只在数值。之所以单独立一档而不是让人每次去界面上抄：这套参数是
+    # 在这台机器上一次次试出来的，抄错一个就白试了。reach_method.py 默认用它。
+    #
+    # 相对 v4 改了什么、为什么（改回去之前请先在真机上重测）：
+    #   max_vel     50 -> 80     跑得更快，任务需要
+    #   ema_alpha   0.20 -> 1.00 **关掉反馈低通**。EMA 的滞后本身也进闭环，
+    #                            α=1 就是直接用原始反馈；代价是量化噪声不再被
+    #                            滤掉，靠死区 1.2mm 和 90% 冻结去挡
+    #   ki          1.6 -> 1.5   略软
+    #   corr_limit  45 -> 45.5   基本没动
+    #   lag_ff      0 -> 0.02    留一点点速度前馈：80mm/s 时只领先 1.6mm，
+    #                            远小于抗饱和阈值（25 + 80×0.8 = 89mm），不会
+    #                            触发"每拍把实测抄进指令"那个回归
+    #   pitch_kp    0(=同 kp) -> 0.05   姿态那一路单独放软
+    #   pitch_ki    3.2 -> 2.6
+    #   pitch_corr_limit_deg 8.6 -> 1.0 姿态修正量最多 1°。这一条是**限制器**：
+    #                            真需要超过 1° 的补偿时会补不满，届时看采样里的
+    #                            sigma_err_deg 是不是长期贴着 1° 的边
+    #   corr_freeze_frac 0.85 -> 0.90   再晚一点才冻结
+    #   collide_ticks 2 -> 3, collide_backoff 3.0 -> 2.5
+    #   dwell_s     0.5 -> 1.0, max_travel 300 -> 310, probe_margin 0.98 -> 0.99
+    #   droop_learn True -> False, droop_fit linear -> table
+    #
+    # **下垂前馈这一档实际上是空转的**，除非先载入一条曲线：droop_learn 关掉
+    # 之后没人往表里写，表是空的，`_droop_ready` 就一直是 False，droop_ff 勾着
+    # 也不起作用（GUI 上没有载入曲线的按钮，所以界面跑就是这个状态）。
+    # 想真用起来：reach_method 里给 droop_file（例如 data/droop_v4_50mms.json），
+    # 或者把 droop_learn 打开让它自己学。曲线是按速度学的，50mm/s 学的那条
+    # 直接拿到 80mm/s 用不对口径 —— 要用就重学一条。
+    "v5": {
+        "_desc": "现场手调档：算法同 V4，数值是在这台真机上调出来的一套（80mm/s、"
+                 "反馈不做低通、姿态修正限幅 1°、过 90% 行程冻结修正）。"
+                 "reach_method.py 默认用它",
+        "profile": "ruckig", "rate_hz": 25.0, "fb_divisor": 2,
+        "max_vel": 80.0, "max_acc": 100.0, "max_jerk": 400.0,
+        "max_travel": 310.0,
+        "lock_axes": True, "lock_pitch": True,
+        "drive_closed_loop": False, "anti_windup": True,
+        "kp": 0.25, "ki": 1.5, "deadband_mm": 1.2, "corr_limit": 45.5,
+        "ema_alpha": 1.0,
+        "lag_ff": 0.02, "lag_ff_auto": False,
+        "pitch_deadband_deg": 0.18, "pitch_kp": 0.05, "pitch_ki": 2.6,
+        "pitch_corr_limit_deg": 1.0,
+        "pi_on_fresh": False, "corr_slew": 0.0, "corr_freeze_frac": 0.90,
+        "leadin_mm": 25.0, "leadin_vel": 15.0, "leadin_settle_s": 3.0,
+        "probe_first": False, "probe_vel": 60.0, "probe_margin": 0.99,
+        "droop_ff": True, "droop_learn": False,
+        "droop_src": "cmd", "droop_fit": "table",
+        "use_load_limit": True, "load_limit": 300, "collide_ticks": 3,
+        "collide_backoff_mm": 2.5, "collide_hold_s": 0.4, "retrace_vel": 30.0,
+        "use_z_guard": True, "z_tol": 2.0, "z_hard": 15.0,
+        "settle_s": 3.0, "dwell_s": 1.0, "cycles": 1,
+    },
+    # ---------------------------------------------------------------- v6
+    # 挂了工具（长杆 / 玻璃管）之后的档。算法和数值都跟 V5 一样，只改两处，
+    # 都是"末端姿态"这一路的：
+    #
+    #   pitch_corr_limit_deg 1.0 -> 4.0
+    #       V5 的 1.0° 是**空载**手调出来的。姿态修正要补的是重力把手臂压下去
+    #       的那一份，力臂随行程变长、还要再乘上工具的重量 —— 实测空载
+    #       30mm/s、行程 200mm 就已经要 0.5~0.9°（data/run_joint_only.csv），
+    #       挂 120mm 短杆的两趟要 0.5~0.77°（run_tube_*.csv）。
+    #       80mm/s、210mm、再挂一根玻璃管，1.0° 必然补不满：补不满的部分
+    #       原样留在末端姿态上，就是"走到最远点杆子翘一点"。
+    #       放到 4° 是留余量，不是让它真去用 4° —— 采样里的 pitch_sat 会告诉你
+    #       实际贴没贴边。
+    #
+    #   freeze_pitch 保持 False（ReachConfig 的新默认）
+    #       corr_freeze_frac=0.90 只冻高度那一路。姿态在行程末端误差最大，
+    #       冻掉它等于把残差挂到停留结束。
+    #
+    # 其余（速度、闭环、下垂、碰撞、整定）和 V5 逐字段一致。
+    "v6": {
+        "_desc": "长杆/玻璃管档：V5 的数值 + 姿态那一路两处 —— 修正限幅 1°→4°"
+                 "（治上翘：1° 挂管补不满），死区 0.18°→0.30°（治抖：限幅放开后"
+                 "这条环不再饱和，量化噪声会顺着它进指令，死区是唯一有效的静音"
+                 "旋钮）。抖动优先于上翘。要把残差也压掉就标一次俯仰前馈",
+        "profile": "ruckig", "rate_hz": 25.0, "fb_divisor": 2,
+        "max_vel": 80.0, "max_acc": 100.0, "max_jerk": 400.0,
+        "max_travel": 310.0,
+        "lock_axes": True, "lock_pitch": True,
+        "drive_closed_loop": False, "anti_windup": True,
+        "kp": 0.25, "ki": 1.5, "deadband_mm": 1.2, "corr_limit": 45.5,
+        "ema_alpha": 1.0,
+        "lag_ff": 0.02, "lag_ff_auto": False,
+        # 姿态这一路和 V5 的区别，只有两处，都是量出来的：
+        #
+        #   pitch_corr_limit_deg 1.0 -> 4.0    治"上翘"。1° 是空载调的，挂玻璃管
+        #                                      补不满，补不满的部分就成了末端残差。
+        #   pitch_deadband_deg   0.18 -> 0.30  治"抖"。限幅一放开，这条环就从
+        #                                      "常年饱和（输出被钉死，噪声传不过去）"
+        #                                      变成"真在跟"，量化噪声顺着环进指令。
+        #                                      死区是这里唯一有效的静音旋钮：
+        #                                      仿真里指令抖动 41.8 -> 17.4 µm(RMS,
+        #                                      杆尖折算)，代价是姿态 |Δ|max 从
+        #                                      0.439° 涨到 0.527°（真机 tune 实测）。
+        #                                      用户明确"抖动优先于上翘"，所以取 0.30。
+        #
+        # 试过、实测更差、别再走一遍的三条（字段留着，默认关）：
+        #   pitch_ema=0.2      给环加低通 = 加滞后，欠阻尼，指令抖动 41.8 -> 87 µm
+        #   pitch_slew_deg     每拍限幅同样是加滞后，还会过冲（-2.2° vs 需要 -1.5°）
+        #   降 pitch_ki / 去掉 pitch_kp
+        #                      更抖：增益低了收不进死区，积分就一直在走
+        #                      （ki 2.6 -> 1.2 时 30 -> 91 µm；kp 归零 30 -> 47 µm）
+        #
+        # 想把残差也压掉又不牺牲安静：标一次 `pitch_ff_deg_per_100mm`（见它的注释），
+        # 把随行程增长的那一份开环补掉，闭环只修残差 —— 那才是治斜坡扰动的正解。
+        "pitch_deadband_deg": 0.30, "pitch_kp": 0.05, "pitch_ki": 2.6,
+        "pitch_corr_limit_deg": 4.0,
+        "pi_on_fresh": False, "corr_slew": 0.0, "corr_freeze_frac": 0.90,
+        "leadin_mm": 25.0, "leadin_vel": 15.0, "leadin_settle_s": 3.0,
+        "probe_first": False, "probe_vel": 60.0, "probe_margin": 0.99,
+        "droop_ff": True, "droop_learn": False,
+        "droop_src": "cmd", "droop_fit": "table",
+        "use_load_limit": True, "load_limit": 300, "collide_ticks": 3,
+        "collide_backoff_mm": 2.5, "collide_hold_s": 0.4, "retrace_vel": 30.0,
+        "use_z_guard": True, "z_tol": 2.0, "z_hard": 15.0,
+        "dwell_s": 1.0, "settle_s": 3.0, "cycles": 1,
+    },
 }
 
 
@@ -411,7 +565,7 @@ class HorizontalReach:
     """在后台线程里跑水平前伸。所有回调都从该线程调用，GUI 侧请自行转到主线程。"""
 
     def __init__(self, arm, home, cfg, joint_limits, on_event=None, on_sample=None,
-                 on_phase=None, model=None):
+                 on_phase=None, model=None, dwell_gate=None):
         self.arm = arm
         self.home = home
         self.cfg = cfg
@@ -433,6 +587,12 @@ class HorizontalReach:
         self.on_event = on_event or (lambda msg, level="info": None)
         self.on_sample = on_sample or (lambda s: None)
         self.on_phase = on_phase or (lambda p: None)
+        # 停留时长的外部判据（温度耦合就是靠它）。签名：
+        #     dwell_gate(已停留秒数) -> (停够了没有, 一行状态文字)
+        # 给了它就由它说了算，`cfg.dwell_s` 不再决定何时结束停留。
+        # 停留期间闭环照常跑（末端仍然钉在最远点、姿态和高度照压），
+        # 变的只是"什么时候算停够了"。
+        self.dwell_gate = dwell_gate
 
         self._abort = threading.Event()
         self._stop_req = threading.Event()
@@ -457,6 +617,11 @@ class HorizontalReach:
         self._last_joints = None      # 关节模式：上一拍发出去的关节角
         self._corr_hold = {}          # 上一拍实际用的修正量（斜率限幅/冻结要用）
         self.corr_frozen = False      # 是否已经进入"靠近极限、不再微调"的区间
+        # 姿态修正贴着限幅的拍数 / 前伸段总拍数。贴得多 = pitch_corr_limit_deg
+        # 给小了，末端姿态会有补不满的残差（挂长杆时尤其明显）。
+        self.pitch_sat_ticks = 0
+        self.pitch_ticks = 0
+        self._corr_t_at_far = 0.0     # 到最远点那一刻的姿态补偿（用来算前馈建议值）
         # corr_slew 的单位是"末端 mm/拍"。z/y 本来就是 mm，θ 和俯仰是弧度，
         # 要按 1/半径 折算成同一个物理量，否则同一个数字对不同轴意义完全不同。
         self._slew_scale = {}
@@ -481,6 +646,8 @@ class HorizontalReach:
         self.worst_dz = self.main_start = 0.0
         self._corr_hold = {}
         self.corr_frozen = False
+        self.pitch_sat_ticks = self.pitch_ticks = 0
+        self._corr_t_at_far = 0.0
         self._last_joints = None
         self._trail = []
         self.collision = None
@@ -895,6 +1062,9 @@ class HorizontalReach:
         f_s = EMA(cfg.ema_alpha)
         f_z = EMA(cfg.ema_alpha)
         f_tit = EMA(cfg.ema_alpha)
+        # 姿态闭环的**输入**单独滤一遍：判据和统计仍然用 pitch_meas（不加料），
+        # 这样"安全判据看到的"和"闭环看到的"分得开。
+        f_pitch_in = EMA(cfg.pitch_ema or cfg.ema_alpha)
 
         # 只在新反馈帧上更新时，两次更新之间隔了 fb_divisor 拍，ki 的"每秒"
         # 含义要按真实间隔算，否则积分速度会差这个倍数。
@@ -902,9 +1072,9 @@ class HorizontalReach:
         pi_z = PI(cfg.kp, cfg.ki, dt_pi, cfg.corr_limit, cfg.deadband_mm)
         pi_s = PI(cfg.kp, cfg.ki, dt, cfg.corr_limit, cfg.deadband_mm)
         # 俯仰的误差和输出都是弧度。死区/限幅/增益都可单独设（0 = 跟 z 那路相同）。
+        pitch_limit = math.radians(cfg.pitch_corr_limit_deg)
         pi_pitch = PI(cfg.pitch_kp or cfg.kp, cfg.pitch_ki or cfg.ki, dt_pi,
-                      math.radians(cfg.pitch_corr_limit_deg),
-                      math.radians(cfg.pitch_deadband_deg))
+                      pitch_limit, math.radians(cfg.pitch_deadband_deg))
 
         if cfg.preflight:
             ok, msg = self._preflight_joint()
@@ -931,6 +1101,10 @@ class HorizontalReach:
 
         sat_ticks = 0
         dwell_until = 0.0
+        dwell_t0 = 0.0
+        dwell_note = ""
+        dwell_done = False
+        last_dwell_sample = 0.0
         t_start = time.time()
         tick = 0
         # 关节角速度估计（差分 + EMA，反馈有噪声，不滤会误触发预测刹车）
@@ -1235,9 +1409,12 @@ class HorizontalReach:
                             f"下垂曲线 {len(self.droop_table)} 个点，先回原位", "ok")
                         target_s = 0.0
                         self._set_phase(PHASE_RETURN)
-                    elif cfg.dwell_s > 0:
-                        dwell_until = time.time() + cfg.dwell_s
-                        self.on_event(f"停留 {cfg.dwell_s:.1f}s", "info")
+                    elif cfg.dwell_s > 0 or self.dwell_gate is not None:
+                        dwell_t0 = time.time()
+                        dwell_until = dwell_t0 + cfg.dwell_s
+                        self.on_event(
+                            "停留：等外部判据（温度耦合）" if self.dwell_gate
+                            else f"停留 {cfg.dwell_s:.1f}s", "info")
                         self._set_phase(PHASE_DWELL)
                     elif cfg.return_home:
                         target_s = 0.0
@@ -1248,7 +1425,20 @@ class HorizontalReach:
 
             elif self.phase == PHASE_DWELL:
                 target_s = prof.pos          # 保持不动，闭环继续压抖动
-                if time.time() >= dwell_until:
+                self._corr_t_at_far = corr.get("t", self._corr_t_at_far)
+                if self.dwell_gate is not None:
+                    # 判据自己炸了不能把手臂晾在最远点：当成"停够了"收工，
+                    # 让它照常返回，出错的事由调用方去报。
+                    try:
+                        dwell_done, note = self.dwell_gate(time.time() - dwell_t0)
+                    except Exception as exc:            # noqa: BLE001
+                        dwell_done, note = True, f"停留判据出错：{exc}"
+                    if note and note != dwell_note:
+                        dwell_note = note
+                        self.on_event("停留 " + note, "info")
+                else:
+                    dwell_done = time.time() >= dwell_until
+                if dwell_done:
                     if cfg.return_home:
                         self.on_event("开始返回初始位置", "info")
                         target_s = 0.0
@@ -1408,12 +1598,38 @@ class HorizontalReach:
                         corr["z"] = hold.get("z", 0.0)
                 # base 不需要闭环：它是直接下发的关节角，没有逆解歧义。
                 if cfg.lock_pitch:
-                    if live:
-                        self._slew_scale["t"] = 1.0 / max(
-                            50.0, self.home.radius + max(0.0, s_meas))
-                        corr["t"] = _slew("t", pi_pitch.update(pitch_ref - pitch_meas))
+                    # 姿态默认**不跟着冻结**：那条"不微调"的要求是冲高度去的，
+                    # 而姿态误差偏偏在行程末端最大。冻掉它等于把末端姿态的残差
+                    # 一直挂到停留结束（挂长杆时会被杆长放大成肉眼可见的翘）。
+                    live_t = (fresh or not cfg.pi_on_fresh) and (
+                        not frozen or not cfg.freeze_pitch)
+                    # 前馈：随行程线性增长的那一份，开环补掉（光滑，不带噪声）。
+                    # 注意**不按速度渐入渐出**（和 z 的 droop_ff 不同）：
+                    # 重力不会因为停下来就消失，姿态那一份补偿在停留期间也得在。
+                    t_ff = (math.radians(cfg.pitch_ff_deg_per_100mm)
+                            * max(0.0, s_cmd) / 100.0)
+                    if live_t:
+                        pitch_in = f_pitch_in.update(sigma_raw)
+                        raw_t = t_ff + pi_pitch.update(pitch_ref - pitch_in)
+                        if cfg.pitch_slew_deg > 0:
+                            # 专用限幅（度/拍）。比共用的 corr_slew 直观：
+                            # 那个的单位是"末端 mm/拍"，还要按半径折算。
+                            prev = hold.get("t", 0.0)
+                            step = math.radians(cfg.pitch_slew_deg)
+                            raw_t = prev + clamp(raw_t - prev, -step, step)
+                            hold["t"] = corr["t"] = clamp(raw_t, -pitch_limit,
+                                                          pitch_limit)
+                        else:
+                            self._slew_scale["t"] = 1.0 / max(
+                                50.0, self.home.radius + max(0.0, s_meas))
+                            corr["t"] = clamp(_slew("t", raw_t), -pitch_limit,
+                                              pitch_limit)
                     else:
                         corr["t"] = hold.get("t", 0.0)
+                    if self.phase in (PHASE_EXTEND, PHASE_BRAKE, PHASE_DWELL):
+                        self.pitch_ticks += 1
+                        if abs(corr["t"]) >= 0.98 * pitch_limit:
+                            self.pitch_sat_ticks += 1
 
             # ---- 在线学习下垂曲线 ----
             # 记的是"这个位置真正需要多少 z 补偿" = 当前给的补偿 - 还差的那部分：
@@ -1499,6 +1715,8 @@ class HorizontalReach:
                 "zw_meas": z_meas, "sigma_meas": pitch_meas,
                 "sigma_err_deg": (pitch_meas - pitch_ref) * 180 / math.pi,
                 "frozen": int(frozen), "corr_live": int(live),
+                "pitch_sat": int(abs(corr.get("t", 0.0)) >= 0.98 * pitch_limit),
+                "t_ff": t_ff if cfg.lock_pitch else 0.0,
                 "load_peak": load_now, "load_ticks": load_ticks,
                 # 抗饱和触发计数。正常运行应该几乎不涨；一直涨说明阈值定低了，
                 # 指令会被实测噪声污染（前伸比回缩抖就是这么来的）。
@@ -1507,8 +1725,15 @@ class HorizontalReach:
             for name in GUARD_JOINTS:
                 sample[name] = float(fb.get(FB_KEY[name], 0.0))
                 sample["load_" + name] = fb.get(LOAD_KEY[name], 0)
-            self.samples.append(sample)
-            self.on_sample(sample)
+            # 温度耦合的停留能到几个小时，25Hz 全记会把内存吃光（5h ≈ 45 万条），
+            # 所以这一段抽稀到 1Hz —— 停留段末端本来就不动，没有信息量。
+            if (self.dwell_gate is not None and self.phase == PHASE_DWELL
+                    and time.time() - last_dwell_sample < 1.0):
+                pass
+            else:
+                last_dwell_sample = time.time()
+                self.samples.append(sample)
+                self.on_sample(sample)
 
             # ---- 节拍 ----
             # 用绝对时刻排程，而不是"dt 减去本拍耗时"。后者遇到一次阻塞就会让
@@ -1526,6 +1751,32 @@ class HorizontalReach:
         if self.fb_rate < 2.0:
             self.on_event(f"注意：实际反馈只有 {self.fb_rate:.1f} Hz，闭环带宽很低。"
                           f"如果拆过总线舵机，固件每条指令都要等缺失 ID 超时。", "warn")
+
+        # 前馈建议值：本趟末端补了多少度，除以行程 -> 就是那条直线的斜率。
+        # 填进 pitch_ff_deg_per_100mm 之后，随行程增长的那一份走开环（光滑、
+        # 不带量化噪声），闭环只修残差、误差落进死区、积分停住 —— 又准又静。
+        # 仿真里（斜坡扰动 + 编码器量化）：指令抖动 25.3 -> 1.0 µm(RMS，杆尖折算)，
+        # 停留残差 0.518° -> 0.150°；前馈标偏 ±20% 仍然远好于不用。
+        if (cfg.lock_pitch and not cfg.pitch_ff_deg_per_100mm
+                and self.reached > 30.0 and abs(self._corr_t_at_far) > 0.3 * math.pi / 180):
+            sug = self._corr_t_at_far * 180 / math.pi / (self.reached / 100.0)
+            self.on_event(
+                f"姿态前馈建议值 {sug:+.2f} °/100mm"
+                f"（本趟末端补偿 {self._corr_t_at_far * 180 / math.pi:+.2f}°，"
+                f"行程 {self.reached:.0f}mm）。填到「运动调整 -> 姿态保持 -> 俯仰前馈」"
+                f"里，抖动和末端残差会一起降 —— 换工具要重标。", "info")
+
+        # 姿态修正贴着限幅 = 补不满，末端姿态会留残差。这条必须说出来：
+        # 挂长杆/玻璃管之后需要的补偿比空载大得多，静悄悄地补不满，
+        # 表现就是"到了末端杆子翘起来一点点"，而采样里其实一直写着饱和。
+        if self.pitch_ticks and self.pitch_sat_ticks / self.pitch_ticks > 0.10:
+            frac = 100.0 * self.pitch_sat_ticks / self.pitch_ticks
+            self.on_event(
+                f"姿态修正有 {frac:.0f}% 的拍贴着限幅 "
+                f"±{self.cfg.pitch_corr_limit_deg:.1f}°（{self.pitch_sat_ticks}"
+                f"/{self.pitch_ticks} 拍）：补不满，末端姿态会留残差。"
+                f"挂了工具就把 pitch_corr_limit_deg 放大（长杆档 v6 给的是 4°）。",
+                "warn")
 
         if self._abort.is_set():
             self._emergency()

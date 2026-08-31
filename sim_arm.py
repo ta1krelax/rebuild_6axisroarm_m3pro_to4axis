@@ -40,14 +40,20 @@ class SimArmSerial:
     仿真也要如实反映这一点，否则测试会给出假的安心感。
     """
 
+    # 真机的编码器是 4096 步/圈 = 0.0879°/步。仿真默认**不量化**（0），
+    # 因为老测试的判据是按"干净反馈"定的；要考"量化噪声经过闭环有多少进指令"
+    # 这类问题时把它打开（measure_jitter 那个脚本就是这么用的）。
+    ENCODER_STEP_DEG = 0.0879
+
     def __init__(self, *a, noise=0.15, tau=0.06, obstacle_r=None,
-                 load_gain=40.0, **kw):
+                 load_gain=40.0, step_deg=0.0, **kw):
         self.is_open = True
         self.sent = []
         self.noise = noise
         self.tau = tau
         self.obstacle_r = obstacle_r
         self.load_gain = load_gain
+        self.step_deg = float(step_deg)      # >0 = 把反馈的关节角量化到这个步长
         self._push = 0.0            # 指令越过障碍物多少 mm
         self._rx = queue.Queue()
         self._lock = threading.Lock()
@@ -179,6 +185,10 @@ class SimArmSerial:
         z = a["z"] + random.gauss(0, n)
         b, s, e, t = self._ik(a["x"], a["y"], a["z"], a["t"])
         jn = n * 0.002
+        if self.step_deg > 0:
+            # 量化到编码器步长：真机上这是抖动的主要来源之一
+            q = math.radians(self.step_deg)
+            b, s, e, t = (round(v / q) * q for v in (b, s, e, t))
         # 顶住障碍物时负载上涨。base 恒为 0，和真机一致。
         push = self._push * self.load_gain
         return {
